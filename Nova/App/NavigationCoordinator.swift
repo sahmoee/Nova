@@ -15,7 +15,7 @@ enum AppTab: Hashable, CaseIterable {
 
     /// Primary destinations shown in app chrome. AI remains an internal destination
     /// for older deep links and saved state, but is entered through Search.
-    static let primaryTabs: [AppTab] = [.home, .discover, .library, .settings]
+    static let primaryTabs: [AppTab] = [.home, .library, .discover, .settings]
 
     /// Display name used by the tvOS menu and the iOS tab bar.
     var title: String {

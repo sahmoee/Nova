@@ -17,7 +17,7 @@ final class AccentManager: ObservableObject {
 
     /// The system action color. Nonisolated so it can
     /// be used as an EnvironmentKey default value (which runs outside the main actor).
-    nonisolated static let fallback = Color(white: 0.84)
+    nonisolated static let fallback = Theme.Colors.accent
 
     /// The current accent color, animated when it changes.
     @Published private(set) var accent: Color = AccentManager.fallback
@@ -25,10 +25,9 @@ final class AccentManager: ObservableObject {
     private var cache: [String: Color] = [:]
     private init() {}
 
-    /// Derives an accent from a poster URL (using the already-cached, downsampled
-    /// image) and publishes it. No-ops gracefully if the image isn't available.
+    /// Compatibility entry point for older presentation code. Nova deliberately
+    /// keeps one fixed accent instead of deriving chrome colors from artwork.
     func deriveAccent(from url: URL?) {
-        // Apple TV chrome stays neutral and consistent as artwork changes.
         set(AccentManager.fallback)
     }
 

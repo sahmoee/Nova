@@ -3,6 +3,16 @@ import XCTest
 
 @MainActor
 final class UIPresentationPolicyTests: XCTestCase {
+    func testQuietCinemaHeroMetricsPreservePlatformDensity() {
+        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPhone), 390)
+        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPad), 480)
+        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .appleTV), 640)
+    }
+
+    func testPrimaryNavigationKeepsLibraryAtTheCenter() {
+        XCTAssertEqual(AppTab.primaryTabs, [.home, .library, .discover, .settings])
+    }
+
     func testSearchTrimsOnlyOuterWhitespace() {
         XCTAssertEqual(NovaPresentationPolicy.searchQuery("  English UK\n"), "English UK")
         XCTAssertEqual(NovaPresentationPolicy.searchQuery(" \n\t "), "")

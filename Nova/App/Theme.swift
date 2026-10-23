@@ -157,7 +157,8 @@ enum Theme {
         static let card = Color(white: 0.16)
         static let cardElevated = Color(white: 0.21)
 
-        static let accent = Color(white: 0.84)
+        /// Nova's fixed neutral accent. Artwork never recolors app chrome.
+        static let accent = Color(white: 0.92)
         static let accentSecondary = Color(white: 0.72)
         static let onAccent = Color(white: 0.10)
         static let iconRed = Color.red
@@ -233,16 +234,16 @@ enum Theme {
     // MARK: - Radii
 
     enum Radius {
-        static var card: CGFloat { Theme.scaled(24, min: 20) }
-        static var largeCard: CGFloat { Theme.scaled(32, min: 26) }
-        static var button: CGFloat { Theme.scaled(20, min: 14) }
+        static var card: CGFloat { Theme.scaled(16, min: 12) }
+        static var largeCard: CGFloat { Theme.scaled(22, min: 16) }
+        static var button: CGFloat { Theme.scaled(14, min: 10) }
         static let pill: CGFloat = 999
         static let poster: CGFloat = 16
         static let thumb: CGFloat = 12
         /// Compact selectors use the same continuous corners on both platforms.
-        static let chip: CGFloat = 16
-        static let navigationPanel: CGFloat = 28
-        static let navigationItem: CGFloat = 18
+        static let chip: CGFloat = 12
+        static let navigationPanel: CGFloat = 16
+        static let navigationItem: CGFloat = 10
     }
 
     enum Control {
@@ -336,11 +337,11 @@ enum Theme {
     // MARK: - Typography helpers
 
     enum Font {
-        static func heroTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(60), weight: .semibold, design: .serif) }
-        static func sectionTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(30), weight: .semibold, design: .serif) }
+        static func heroTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(60), weight: .bold) }
+        static func sectionTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(30), weight: .semibold) }
         static func cardTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(22), weight: .semibold) }
         static func cardSubtitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(18), weight: .regular) }
-        static func screenTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(56), weight: .semibold, design: .serif) }
+        static func screenTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(56), weight: .semibold) }
         static func eyebrow() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(13), weight: .semibold) }
     }
 }
