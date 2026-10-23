@@ -9,6 +9,13 @@ final class UIPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .appleTV), 640)
     }
 
+    func testQuietCinemaHeroGrowsOnlyForAccessibilityText() {
+        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPhone, accessibilityText: true), 470)
+        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPad, accessibilityText: true), 560)
+        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .appleTV, accessibilityText: true), 640)
+        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPhone, accessibilityText: false), 390)
+    }
+
     func testPrimaryNavigationKeepsLibraryAtTheCenter() {
         XCTAssertEqual(AppTab.primaryTabs, [.home, .library, .discover, .settings])
     }
@@ -16,6 +23,15 @@ final class UIPresentationPolicyTests: XCTestCase {
     func testHeroOffersOnePrimaryAndAtMostOneSecondaryAction() {
         XCTAssertEqual(HeroActionPolicy.actions(hasMoreInfo: true), [.play, .moreInfo])
         XCTAssertEqual(HeroActionPolicy.actions(hasMoreInfo: false), [.play])
+    }
+
+    func testHeroMotionHonorsBothMotionPreferences() {
+        XCTAssertTrue(HeroMotionPolicy.allowsMotion(reduceArtworkMotion: false,
+                                                    accessibilityReduceMotion: false))
+        XCTAssertFalse(HeroMotionPolicy.allowsMotion(reduceArtworkMotion: true,
+                                                     accessibilityReduceMotion: false))
+        XCTAssertFalse(HeroMotionPolicy.allowsMotion(reduceArtworkMotion: false,
+                                                     accessibilityReduceMotion: true))
     }
 
     func testSearchTrimsOnlyOuterWhitespace() {

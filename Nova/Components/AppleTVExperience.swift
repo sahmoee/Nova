@@ -19,6 +19,13 @@ enum HeroActionPolicy {
     }
 }
 
+enum HeroMotionPolicy {
+    static func allowsMotion(reduceArtworkMotion: Bool,
+                             accessibilityReduceMotion: Bool) -> Bool {
+        !reduceArtworkMotion && !accessibilityReduceMotion
+    }
+}
+
 @MainActor
 final class ArtworkHeaderCoordinator: ObservableObject {
     static let shared = ArtworkHeaderCoordinator()
@@ -200,7 +207,7 @@ struct ImmersiveFeaturedHero: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            Button { onOpen(item) } label: {
+            ZStack {
                 CachedAsyncImage(url: item.backdropURL ?? item.posterURL, maxPixel: 1600) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
@@ -219,11 +226,8 @@ struct ImmersiveFeaturedHero: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open \(item.displayTitle)")
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("FEATURED")

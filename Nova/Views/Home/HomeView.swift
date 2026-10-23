@@ -29,6 +29,8 @@ struct HomeView: View {
     @State private var heroIndex = 0
     @State private var shelfRefreshToken = UUID()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Namespace private var heroFocusNS
 
     enum HomeRoute: Hashable {
@@ -243,6 +245,14 @@ struct HomeView: View {
     @ViewBuilder
     private var heroCarousel: some View {
         let items = heroItems
+        let heroHeight = PlatformCapabilities.homeHeroHeight(
+            for: PlatformCapabilities.platform,
+            accessibilityText: dynamicTypeSize.isAccessibilitySize
+        )
+        let allowsHeroMotion = HeroMotionPolicy.allowsMotion(
+            reduceArtworkMotion: profiles.preferences.reduceArtworkMotion,
+            accessibilityReduceMotion: accessibilityReduceMotion
+        )
         if items.isEmpty {
             fallbackHeader
         } else {
@@ -251,16 +261,16 @@ struct HomeView: View {
                     let safeIndex = min(heroIndex, items.count - 1)
                     let item = items[safeIndex]
                     ImmersiveFeaturedHero(item: item,
-                                          height: PlatformCapabilities.homeHeroHeight,
+                                          height: heroHeight,
                                           onOpen: openDetail,
                                           onPlay: play)
                         .overlay(alignment: .top) { topBar }
                         .id(item.id)
                         .transition(.opacity)
                 }
-                .animation(profiles.preferences.reduceArtworkMotion ? nil : .easeInOut(duration: 0.55),
+                .animation(allowsHeroMotion ? .easeInOut(duration: 0.55) : nil,
                            value: heroIndex)
-                .frame(height: PlatformCapabilities.homeHeroHeight)
+                .frame(height: heroHeight)
                 .contentShape(Rectangle())
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 25)
@@ -283,7 +293,7 @@ struct HomeView: View {
                                 .frame(width: index == heroIndex ? 18 : 7, height: 7)
                         }
                     }
-                    .animation(.easeOut(duration: 0.18), value: heroIndex)
+                    .animation(allowsHeroMotion ? .easeOut(duration: 0.18) : nil, value: heroIndex)
                     // Accessibility: the dots are decorative; VoiceOver reads the hero itself.
                     .accessibilityHidden(true)
                 }
@@ -297,11 +307,11 @@ struct HomeView: View {
                     ImageLoader.shared.prefetch(urls, maxPixel: 1600)
                 }
                 guard profiles.preferences.autoAdvanceHero,
-                      !profiles.preferences.reduceArtworkMotion,
+                      allowsHeroMotion,
                       items.count > 1 else { return }
                 try? await Task.sleep(for: .seconds(9))
                 guard !Task.isCancelled, scenePhase == .active else { return }
-                withAnimation(.easeInOut(duration: 0.5)) {
+                withAnimation(allowsHeroMotion ? .easeInOut(duration: 0.5) : nil) {
                     heroIndex = (heroIndex + 1) % items.count
                 }
             }

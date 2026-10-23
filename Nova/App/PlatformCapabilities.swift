@@ -122,9 +122,13 @@ enum PlatformCapabilities {
     /// Quiet Cinema keeps artwork subordinate to the personal shelves on handheld
     /// devices while preserving a true ten-foot composition on Apple TV.
     static func homeHeroHeight(for platform: NovaPlatform) -> CGFloat {
+        homeHeroHeight(for: platform, accessibilityText: false)
+    }
+
+    static func homeHeroHeight(for platform: NovaPlatform, accessibilityText: Bool) -> CGFloat {
         switch platform {
-        case .iPhone:  return 390
-        case .iPad:    return 480
+        case .iPhone:  return accessibilityText ? 470 : 390
+        case .iPad:    return accessibilityText ? 560 : 480
         case .appleTV: return 640
         }
     }
