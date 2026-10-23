@@ -13,6 +13,11 @@ final class UIPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(AppTab.primaryTabs, [.home, .library, .discover, .settings])
     }
 
+    func testHeroOffersOnePrimaryAndAtMostOneSecondaryAction() {
+        XCTAssertEqual(HeroActionPolicy.actions(hasMoreInfo: true), [.play, .moreInfo])
+        XCTAssertEqual(HeroActionPolicy.actions(hasMoreInfo: false), [.play])
+    }
+
     func testSearchTrimsOnlyOuterWhitespace() {
         XCTAssertEqual(NovaPresentationPolicy.searchQuery("  English UK\n"), "English UK")
         XCTAssertEqual(NovaPresentationPolicy.searchQuery(" \n\t "), "")

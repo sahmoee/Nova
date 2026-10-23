@@ -86,7 +86,7 @@ struct HomeView: View {
         tvWatchNowContent
         #else
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Spacing.rowGap) {
+            LazyVStack(alignment: .leading, spacing: Theme.isCompact ? Theme.Spacing.lg : Theme.Spacing.rowGap) {
                 if !env.tmdb.hasKey {
                     setupBanner
                 }

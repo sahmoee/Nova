@@ -25,7 +25,6 @@ struct FeaturedHero: View {
     @Environment(\.dynamicAccent) private var accent
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var env: AppEnvironment
-    @EnvironmentObject private var library: LibraryStore
     @State private var details: CatalogItem?
 
     var body: some View {
@@ -45,10 +44,10 @@ struct FeaturedHero: View {
     private var heroHeight: CGFloat {
         if let height { return height }
         #if os(tvOS)
-        return 560
+        return 520
         #else
-        if dynamicTypeSize.isAccessibilitySize { return Theme.isCompact ? 520 : 560 }
-        return Theme.isCompact ? 420 : 500
+        if dynamicTypeSize.isAccessibilitySize { return Theme.isCompact ? 460 : 520 }
+        return Theme.isCompact ? 360 : 440
         #endif
     }
 
@@ -78,9 +77,6 @@ struct FeaturedHero: View {
                         .font(.appFont(13, weight: .bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10).padding(.vertical, 4)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 1))
-                        .shadow(color: .black.opacity(0.4), radius: 4)
                 }
                 Text(item.displayTitle)
                     .font(Theme.Font.heroTitle())
@@ -124,7 +120,6 @@ struct FeaturedHero: View {
         }
         .frame(width: width, height: heroHeight)
         .clipped()
-        .onAppear { AccentManager.shared.deriveAccent(from: item.posterURL ?? item.backdropURL) }
     }
 
     private var heroMetadata: String {
@@ -138,24 +133,6 @@ struct FeaturedHero: View {
     private var heroActions: some View {
         HStack(spacing: Theme.Spacing.sm) {
             playButton
-            #if os(tvOS)
-            Button {
-                if library.isQueued(item) {
-                    library.removeFromQueue(item)
-                    ToastCenter.shared.show("Removed from Up Next")
-                } else {
-                    library.add(item)
-                    library.addToQueue(item)
-                    ToastCenter.shared.show("Added to Up Next")
-                }
-            } label: {
-                Image(systemName: library.isQueued(item) ? "checkmark" : "plus")
-                    .font(.appFont(26, weight: .semibold))
-                    .frame(width: 58, height: 48)
-            }
-            .buttonStyle(HeroIconButtonStyle())
-            .accessibilityLabel(library.isQueued(item) ? "Remove from Up Next" : "Add to Up Next")
-            #endif
             if let onMoreInfo {
                 Button { onMoreInfo(item) } label: {
                     #if os(tvOS)
@@ -179,17 +156,6 @@ struct FeaturedHero: View {
                 #endif
                 .accessibilityLabel("More info about \(item.title)")
             }
-            #if os(tvOS)
-            if let onMoreInfo {
-                Button { onMoreInfo(item) } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.appFont(27, weight: .semibold))
-                        .frame(width: 58, height: 48)
-                }
-                .buttonStyle(HeroIconButtonStyle())
-                .accessibilityLabel("Open \(item.title)")
-            }
-            #endif
         }
     }
 
@@ -265,8 +231,10 @@ private struct HeroInfoButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(active ? 0.9 : 0.35), lineWidth: 1))
+                .background(Color.black.opacity(active ? 0.78 : 0.58),
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous)
+                    .stroke(.white.opacity(active ? 0.9 : 0.24), lineWidth: 1))
                 .foregroundStyle(.white)
                 .scaleEffect(active && !Theme.isReduceMotion ? 1.06 : 1.0)
                 .animation(Theme.isReduceMotion ? nil : .easeOut(duration: 0.18), value: active)
@@ -295,7 +263,8 @@ private struct HeroPlayButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .background(Theme.Colors.focusedControl, in: Capsule())
+                .background(Theme.Colors.focusedControl,
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous))
                 .foregroundStyle(Theme.Colors.onAccent)
                 .scaleEffect(active && !Theme.isReduceMotion ? 1.06 : 1.0)
                 .shadow(color: active ? Theme.Colors.accent.opacity(0.55) : .black.opacity(0.22),

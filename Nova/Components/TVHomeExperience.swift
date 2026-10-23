@@ -20,7 +20,6 @@ struct TVHomeHeroCarousel: View {
     var onOpen: (MediaItem) -> Void
 
     @EnvironmentObject private var env: AppEnvironment
-    @EnvironmentObject private var library: LibraryStore
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
@@ -31,7 +30,7 @@ struct TVHomeHeroCarousel: View {
     @State private var titleLogoURL: URL?
     @State private var logoContentKey: String?
 
-    private enum Action: Hashable { case play, queue, info }
+    private enum Action: Hashable { case play, info }
 
     // Selection follows media identity when history or queue ordering changes.
     private var currentItem: MediaItem? {
@@ -200,17 +199,7 @@ struct TVHomeHeroCarousel: View {
                 .focused($focusedAction, equals: .play)
                 .prefersDefaultFocus(true, in: playFocusNamespace)
                 .accessibilityLabel("\(item.hasResumePoint ? "Resume" : "Play") \(item.displayTitle)")
-                .buttonStyle(TVReferenceButtonStyle(selected: true, cornerRadius: 28))
-
-                Button { toggleQueue(item) } label: {
-                    Image(systemName: library.isQueued(item) ? "checkmark" : "plus")
-                        .font(.appFont(27, weight: .medium))
-                        .frame(width: TVReferenceStyle.controlHeight, height: TVReferenceStyle.controlHeight)
-                }
-                .accessibilityIdentifier("home.hero.queue")
-                .focused($focusedAction, equals: .queue)
-                .accessibilityLabel(library.isQueued(item) ? "Remove from Up Next" : "Add to Up Next")
-                .buttonStyle(TVReferenceButtonStyle(cornerRadius: 28))
+                .buttonStyle(TVReferenceButtonStyle(selected: true, cornerRadius: Theme.Radius.button))
 
                 Button { onOpen(item) } label: {
                     Image(systemName: "info.circle")
@@ -220,7 +209,7 @@ struct TVHomeHeroCarousel: View {
                 .accessibilityIdentifier("home.hero.info")
                 .focused($focusedAction, equals: .info)
                 .accessibilityLabel("More information about \(item.displayTitle)")
-                .buttonStyle(TVReferenceButtonStyle(cornerRadius: 28))
+                .buttonStyle(TVReferenceButtonStyle(cornerRadius: Theme.Radius.button))
             }
             .padding(.top, 8)
         }
@@ -288,16 +277,6 @@ struct TVHomeHeroCarousel: View {
             values.append(item.subtitleLine)
         }
         return values.joined(separator: " · ")
-    }
-
-    private func toggleQueue(_ item: MediaItem) {
-        if library.isQueued(item) {
-            library.removeFromQueue(item)
-            ToastCenter.shared.show("Removed from Up Next")
-        } else {
-            library.addToQueue(item)
-            ToastCenter.shared.show("Added to Up Next")
-        }
     }
 
     private func advance() {

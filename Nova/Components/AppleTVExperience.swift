@@ -8,6 +8,17 @@
 
 import SwiftUI
 
+enum HeroAction: Equatable {
+    case play
+    case moreInfo
+}
+
+enum HeroActionPolicy {
+    static func actions(hasMoreInfo: Bool) -> [HeroAction] {
+        hasMoreInfo ? [.play, .moreInfo] : [.play]
+    }
+}
+
 @MainActor
 final class ArtworkHeaderCoordinator: ObservableObject {
     static let shared = ArtworkHeaderCoordinator()
@@ -179,37 +190,19 @@ struct NovaGradientPageHeader: View {
     }
 }
 
-/// Artwork-led Home hero inspired by modern streaming storefronts. It deliberately
-/// contains no embedded controls: tapping opens Nova's own detail page, while the
-/// persistent app tab bar remains completely independent and unchanged.
+/// Quiet Cinema hero: artwork establishes context while one primary and one
+/// secondary action keep the user's next choice obvious.
 struct ImmersiveFeaturedHero: View {
     let item: MediaItem
     let height: CGFloat
     var onOpen: (MediaItem) -> Void
     var onPlay: (MediaItem) -> Void
 
-    @Environment(\.dynamicAccent) private var accent
-
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             Button { onOpen(item) } label: {
-                ZStack {
                 CachedAsyncImage(url: item.backdropURL ?? item.posterURL, maxPixel: 1600) { image in
-                    ZStack {
-                        // A full-bleed copy prevents bars around unusually tall or
-                        // narrow artwork without stretching the visible composition.
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .blur(radius: 22)
-                            .scaleEffect(1.08)
-
-                        // The primary copy is always complete and keeps its native
-                        // aspect ratio. It is never widened to fit the device.
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                    }
+                    image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
                     Rectangle().fill(Theme.Colors.card).shimmering()
                 }
@@ -227,11 +220,6 @@ struct ImmersiveFeaturedHero: View {
                     endPoint: .bottom
                 )
 
-                RadialGradient(colors: [.clear, .black.opacity(0.34)],
-                               center: .center,
-                               startRadius: 120,
-                               endRadius: 520)
-                }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -268,7 +256,7 @@ struct ImmersiveFeaturedHero: View {
                             .padding(.horizontal, 18)
                             .frame(minHeight: 44)
                     }
-                    .buttonStyle(NovaChipButtonStyle())
+                    .buttonStyle(FocusableButtonStyle(prominent: false))
                 }
                 .padding(.top, 4)
             }
@@ -277,7 +265,6 @@ struct ImmersiveFeaturedHero: View {
             .padding(.bottom, Theme.Spacing.lg)
         }
         .frame(height: height)
-        .onAppear { AccentManager.shared.deriveAccent(from: item.backdropURL ?? item.posterURL) }
     }
 }
 
