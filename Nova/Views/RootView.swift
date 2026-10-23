@@ -34,10 +34,6 @@ struct RootView: View {
 
     var body: some View {
         rootContent
-            #if os(tvOS)
-            .buttonStyle(.glass)
-            .buttonBorderShape(.roundedRectangle(radius: 14))
-            #endif
             .environmentObject(nav)
             .environment(\.dynamicAccent, accentManager.accent)
             .tint(accentManager.accent)
@@ -214,7 +210,7 @@ struct RootView: View {
             .navigationTitle("Nova")
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
-            .background(.ultraThinMaterial)
+            .background(Theme.Colors.backgroundElevated)
             .safeAreaInset(edge: .bottom) {
                 AppleTVProfileButton(store: ViewingProfileStore.shared) {
                     nav.selection = .settings
@@ -447,13 +443,10 @@ private struct NovaHomeBar: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Theme.Colors.backgroundElevated.opacity(reduceTransparency ? 1 : 0.97),
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.navigationPanel, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.navigationPanel, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.13), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.30), radius: 18, y: 7)
-        .padding(.horizontal, 10)
-        .padding(.bottom, 5)
+        .background(Theme.Colors.backgroundElevated.opacity(reduceTransparency ? 1 : 0.98))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Theme.Colors.separator).frame(height: 0.5)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Main navigation")
     }
@@ -474,11 +467,15 @@ private struct NovaNavigationItemStyle: ButtonStyle {
         @Environment(\.isFocused) private var focused
         @State private var hovering = false
         var body: some View {
-            let shape = RoundedRectangle(cornerRadius: Theme.Radius.navigationItem, style: .continuous)
             configuration.label
-                .background(Color.primary.opacity(configuration.isPressed ? 0.18 : selected ? 0.11 : hovering ? 0.06 : 0), in: shape)
-                .overlay(shape.strokeBorder(selected || focused ? Color.accentColor.opacity(contrast == .increased ? 1 : 0.65) : .clear,
-                                            lineWidth: focused || contrast == .increased ? 2 : 1))
+                .opacity(configuration.isPressed ? 0.62 : hovering ? 0.82 : 1)
+                .overlay(alignment: .bottom) {
+                    if selected || focused {
+                        Capsule()
+                            .fill(Theme.Colors.accent)
+                            .frame(width: 20, height: contrast == .increased ? 3 : 2)
+                    }
+                }
                 .onHover { hovering = $0 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)

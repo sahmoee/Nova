@@ -935,7 +935,7 @@ struct LibraryView: View {
 
             HStack(spacing: 9) {
                 Text("Library")
-                .font(.appFont(Theme.isCompact ? 32 : 54, weight: .semibold, design: .serif))
+                .font(.appFont(Theme.isCompact ? 30 : 44, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
@@ -944,14 +944,13 @@ struct LibraryView: View {
                 optionsMenu
             }
             .padding(.horizontal, Theme.Spacing.edge)
-            .padding(.top, Theme.isCompact ? 68 : 30)
+            .padding(.top, Theme.isCompact ? 54 : 24)
         }
         // Reach behind the status bar and retain enough vertical room to show the
         // complete selected artwork. The backdrop itself uses aspect-fit over a
         // blurred full-bleed copy, so this never widens or distorts a poster.
-        .frame(height: Theme.isCompact ? 300 : 320)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.isCompact ? 32 : 34, style: .continuous))
-        .padding(.horizontal, Theme.isCompact ? 8 : Theme.Spacing.edge)
+        .frame(height: Theme.isCompact ? 220 : 260)
+        .clipped()
         .animation(profiles.preferences.reduceArtworkMotion ? nil : Theme.Motion.crossfade,
                    value: historyHeroIndex)
         .task(id: heroes.map(\.contentKey)) {
@@ -1075,8 +1074,8 @@ struct LibraryView: View {
                 .font(.appFont(16, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 36, height: 36)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75))
+                .background(Theme.Colors.backgroundElevated, in: Circle())
+                .overlay(Circle().strokeBorder(Theme.Colors.separator, lineWidth: 0.75))
         }
         .novaIconStyle()
         .accessibilityLabel("Library options")
@@ -1184,8 +1183,11 @@ struct LibraryView: View {
                minHeight: Theme.isCompact ? 42 : Theme.minTouchTarget,
                alignment: .leading)
         .padding(.horizontal, Theme.isCompact ? 7 : Theme.Spacing.sm)
-        .cinematicGlass(radius: Theme.isCompact ? 11 : 14)
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Theme.Colors.backgroundElevated,
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous)
+            .strokeBorder(Theme.Colors.separator, lineWidth: 0.5))
+        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous))
     }
 
     private var librarySectionHeader: some View {
