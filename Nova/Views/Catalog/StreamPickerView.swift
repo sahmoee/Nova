@@ -21,6 +21,8 @@ struct StreamPickerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject private var network = NetworkConditionMonitor.shared
+    @ObservedObject private var ruleStore = StreamRuleStore.shared
+    @AppStorage(StreamRowDetail.storageKey) private var rowDetailsRaw = StreamRowDetail.defaultValue
 
     @State private var streams: [StreamOption] = []
     @State private var deadStreamIDs: Set<String> = []
@@ -95,7 +97,7 @@ struct StreamPickerView: View {
                 content
             }
         }
-        .fullScreenCover(item: $playable) { item in
+        .novaFullScreenCover(item: $playable) { item in
             // Present the player as a full-screen cover so no tab bar, sidebar,
             // or mini-bar remains visible during playback on any platform.
             NavigationStack {
@@ -349,7 +351,17 @@ struct StreamPickerView: View {
 
     /// Streams after applying the active filters, preserving rank order. Combines the
     /// chip filters with any active smart (natural-language) filter.
+    /// Streams after chip, smart and rule filters. Rule-hidden streams drop out
+    /// unless every remaining stream is hidden, so the list is never emptied by rules.
     private var filteredStreams: [StreamOption] {
+        let engine = ruleStore.engine
+        let candidates = chipFilteredStreams
+        guard !engine.isEmpty else { return candidates }
+        let visible = candidates.filter { !engine.isHidden($0) }
+        return visible.isEmpty ? candidates : visible
+    }
+
+    private var chipFilteredStreams: [StreamOption] {
         streams.filter { s in
             // Streams that already failed to resolve this session are excluded.
             if deadStreamIDs.contains(s.id) { return false }
@@ -605,6 +617,19 @@ struct StreamPickerView: View {
         .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
     }
 
+    /// One user-ordered metadata item on a stream row (see StreamRowDetail).
+    @ViewBuilder
+    private func rowDetail(_ detail: StreamRowDetail, for stream: StreamOption) -> some View {
+        switch detail {
+        case .addon: Label(stream.addonName, systemImage: "puzzlepiece.extension")
+        case .size: if let size = stream.sizeDisplay { Text(size) }
+        case .seeders: if let seeders = stream.seeders { Label("\(seeders)", systemImage: "arrow.up.circle") }
+        case .codec: if stream.videoCodec != .unknown { Text(stream.videoCodec.rawValue) }
+        case .audio: if let ch = stream.audioChannels { Text(ch) }
+        case .language: if let lang = stream.languages.first { Text(lang) }
+        }
+    }
+
     private func streamRow(_ stream: StreamOption, labels: [StreamRanker.StreamLabel]) -> some View {
         Button { startPlayback(stream) } label: {
             (dynamicTypeSize.isAccessibilitySize || Theme.isCompact
@@ -632,6 +657,13 @@ struct StreamPickerView: View {
                             ForEach(labels, id: \.rawValue) { label in
                                 matchLabel(label)
                             }
+                        }
+                    }
+                    // User stream rule tags, in rule order.
+                    let ruleTags = ruleStore.engine.matches(stream)
+                    if !ruleTags.isEmpty {
+                        WrapFlowLayout(spacing: 6, lineSpacing: 6) {
+                            ForEach(ruleTags) { StreamRuleTagChip(rule: $0) }
                         }
                     }
                     // Playback confidence: an instant plain-language read.
@@ -669,12 +701,9 @@ struct StreamPickerView: View {
                         #endif
                     }
                     WrapFlowLayout(spacing: Theme.Spacing.sm, lineSpacing: 6) {
-                        Label(stream.addonName, systemImage: "puzzlepiece.extension")
-                        if let size = stream.sizeDisplay { Text(size) }
-                        if let seeders = stream.seeders { Label("\(seeders)", systemImage: "arrow.up.circle") }
-                        if stream.videoCodec != .unknown { Text(stream.videoCodec.rawValue) }
-                        if let ch = stream.audioChannels { Text(ch) }
-                        if let lang = stream.languages.first { Text(lang) }
+                        ForEach(StreamRowDetail.decode(rowDetailsRaw)) { detail in
+                            rowDetail(detail, for: stream)
+                        }
                     }
                     .font(.appFont(15))
                     .foregroundStyle(.secondary)

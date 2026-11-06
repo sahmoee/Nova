@@ -15,6 +15,26 @@ import CryptoKit
 #if canImport(UIKit)
 import UIKit
 typealias PlatformImage = UIImage
+#elseif os(macOS)
+import AppKit
+typealias PlatformImage = NSImage
+
+extension NSImage {
+    var cgImage: CGImage? { cgImage(forProposedRect: nil, context: nil, hints: nil) }
+    convenience init(cgImage: CGImage) { self.init(cgImage: cgImage, size: .zero) }
+    func pngData() -> Data? {
+        guard let cgImage else { return nil }
+        return NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:])
+    }
+    func jpegData(compressionQuality: CGFloat) -> Data? {
+        guard let cgImage else { return nil }
+        return NSBitmapImageRep(cgImage: cgImage).representation(using: .jpeg, properties: [.compressionFactor: compressionQuality])
+    }
+}
+
+extension Image {
+    init(uiImage: NSImage) { self.init(nsImage: uiImage) }
+}
 #endif
 
 /// NSCache is internally synchronized. Boxing it lets views read already-decoded

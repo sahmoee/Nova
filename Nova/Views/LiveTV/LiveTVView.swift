@@ -8,7 +8,7 @@
 //
 
 import SwiftUI
-#if os(iOS)
+#if os(iOS) || os(macOS)
 import WebKit
 #elseif os(tvOS)
 import CoreImage.CIFilterBuiltins
@@ -87,7 +87,7 @@ struct LiveTVView: View {
                     .background(.black.opacity(0.5))
             }
         }
-        .fullScreenCover(item: $playable) { item in
+        .novaFullScreenCover(item: $playable) { item in
             // Present the player as a full-screen cover so no tab bar, sidebar,
             // or mini-bar remains visible during playback on any platform.
             NavigationStack { PlayerView(item: item) }
@@ -346,6 +346,9 @@ struct SportsProvidersView: View {
 
     @State private var tvProvider: Provider?
     @State private var showsCustomWebsite = false
+    #if os(macOS)
+    @Environment(\.openURL) private var openURL
+    #endif
     #if os(tvOS)
     @State private var pendingCustomWebsite: URL?
     #endif
@@ -387,8 +390,12 @@ struct SportsProvidersView: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: Theme.Spacing.md)],
                           spacing: Theme.Spacing.md) {
                     ForEach(providers) { provider in
-                        #if os(iOS)
+                        #if os(iOS) || os(macOS)
                         NavigationLink(value: provider) { providerCard(provider) }
+                            .buttonStyle(NovaArtworkButtonStyle())
+                        #elseif os(macOS)
+                        // The Mac opens providers in the default browser.
+                        Button { openURL(provider.url) } label: { providerCard(provider) }
                             .buttonStyle(NovaArtworkButtonStyle())
                         #else
                         Button { tvProvider = provider } label: { providerCard(provider) }
@@ -412,11 +419,11 @@ struct SportsProvidersView: View {
                 #endif
             }
         }
-        #if os(iOS)
+        #if os(iOS) || os(macOS)
         .navigationDestination(for: Provider.self) { provider in
             SportsProviderBrowser(title: provider.name, url: provider.url)
         }
-        #else
+        #elseif os(tvOS)
         .sheet(item: $tvProvider) { provider in
             SportsTVHandoffView(title: provider.name, payload: provider.url.absoluteString)
         }
@@ -475,8 +482,10 @@ private struct CustomSportsWebsiteEntryView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
     @State private var errorMessage: String?
-    #if os(iOS)
+    #if os(iOS) || os(macOS)
     @State private var openedURL: URL?
+    #elseif os(macOS)
+    @Environment(\.openURL) private var openURL
     #endif
 
     var body: some View {
@@ -528,7 +537,7 @@ private struct CustomSportsWebsiteEntryView: View {
                     Button("Cancel") { dismiss() }
                 }
             }
-            #if os(iOS)
+            #if os(iOS) || os(macOS)
             .navigationDestination(isPresented: Binding(
                 get: { openedURL != nil },
                 set: { if !$0 { openedURL = nil } }
@@ -547,8 +556,11 @@ private struct CustomSportsWebsiteEntryView: View {
             return
         }
         errorMessage = nil
-        #if os(iOS)
+        #if os(iOS) || os(macOS)
         openedURL = url
+        #elseif os(macOS)
+        openURL(url)
+        dismiss()
         #else
         onTVHandoff(url)
         dismiss()
@@ -599,24 +611,38 @@ private struct SportsTVHandoffView: View {
 }
 #endif
 
-#if os(iOS)
+#if os(iOS) || os(macOS)
 private struct SportsProviderBrowser: View {
     let title: String
     let url: URL
     var body: some View {
         PopupBlockingWebView(url: url)
             .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
+            .novaInlineNavigationTitle()
             .background(Theme.Colors.appBackground)
     }
 }
 
-private struct PopupBlockingWebView: UIViewRepresentable {
+#if os(macOS)
+private typealias SportsWebRepresentable = NSViewRepresentable
+#else
+private typealias SportsWebRepresentable = UIViewRepresentable
+#endif
+
+private struct PopupBlockingWebView: SportsWebRepresentable {
     let url: URL
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> WKWebView {
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { makeWebView(context: context) }
+    func updateNSView(_ view: WKWebView, context: Context) { updateWebView(view, context: context) }
+    #else
+    func makeUIView(context: Context) -> WKWebView { makeWebView(context: context) }
+    func updateUIView(_ view: WKWebView, context: Context) { updateWebView(view, context: context) }
+    #endif
+
+    private func makeWebView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.websiteDataStore = .default()
@@ -629,7 +655,7 @@ private struct PopupBlockingWebView: UIViewRepresentable {
         return webView
     }
 
-    func updateUIView(_ webView: WKWebView, context: Context) {
+    private func updateWebView(_ webView: WKWebView, context: Context) {
         guard webView.url == nil else { return }
         webView.load(URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad,
                                 timeoutInterval: 30))

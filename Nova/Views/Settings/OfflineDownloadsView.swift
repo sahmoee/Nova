@@ -96,7 +96,7 @@ private struct OfflineDownloadsContent: View {
         } message: {
             Text("Remove \(manager.completedCount) completed downloads from this device. Your library and watch progress are kept.")
         }
-        .fullScreenCover(item: $playbackItem) { item in
+        .novaFullScreenCover(item: $playbackItem) { item in
             NavigationStack { PlayerView(item: item) }
         }
         .onAppear { manager.reconcileFiles(); manager.refreshDeviceStatuses() }

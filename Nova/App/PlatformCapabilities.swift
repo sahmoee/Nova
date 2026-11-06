@@ -18,12 +18,14 @@ enum NovaPlatform: String, Codable, CaseIterable {
     case iPhone
     case iPad
     case appleTV
+    case mac
 
     var displayName: String {
         switch self {
         case .iPhone:  return "iPhone"
         case .iPad:    return "iPad"
         case .appleTV: return "Apple TV"
+        case .mac: return "Mac"
         }
     }
 }
@@ -64,6 +66,11 @@ enum PlatformCapabilities {
     static var platform: NovaPlatform {
         #if os(tvOS)
         return .appleTV
+        #elseif os(macOS)
+        return .mac
+        #elseif targetEnvironment(macCatalyst)
+        // Reuse the wide, sidebar-based composition on resizable Mac windows.
+        return .iPad
         #else
         return idiom == .pad ? .iPad : .iPhone
         #endif
@@ -72,12 +79,15 @@ enum PlatformCapabilities {
     static var navigationStyle: PlatformNavigationStyle {
         switch platform {
         case .iPhone:  return .bottomTabs
-        case .iPad:    return .sidebar
+        case .iPad, .mac: return .sidebar
         case .appleTV: return .televisionTabs
         }
     }
 
     static func supports(_ feature: PlatformFeature) -> Bool {
+        #if targetEnvironment(macCatalyst) || os(macOS)
+        if [.haptics, .widgets, .qrScanner, .pullToRefresh, .externalPlayers].contains(feature) { return false }
+        #endif
         switch feature {
         case .haptics, .widgets, .spotlight, .qrScanner, .shareSheet,
              .externalPlayers, .dragAndDrop, .pullToRefresh,
@@ -96,8 +106,10 @@ enum PlatformCapabilities {
             #endif
 
         case .multiColumnNavigation:
-            #if os(iOS)
-            return idiom == .pad
+            #if os(macOS)
+            return true
+            #elseif os(iOS)
+            return idiom == .pad || idiom == .mac
             #else
             return false
             #endif
@@ -108,7 +120,7 @@ enum PlatformCapabilities {
         switch platform {
         case .iPhone:
             return EdgeInsets(top: 12, leading: 20, bottom: 24, trailing: 20)
-        case .iPad:
+        case .iPad, .mac:
             return EdgeInsets(top: 18, leading: 34, bottom: 34, trailing: 34)
         case .appleTV:
             return EdgeInsets(top: 38, leading: 70, bottom: 52, trailing: 70)
@@ -116,19 +128,9 @@ enum PlatformCapabilities {
     }
 
     static var homeHeroHeight: CGFloat {
-        homeHeroHeight(for: platform)
-    }
-
-    /// Quiet Cinema keeps artwork subordinate to the personal shelves on handheld
-    /// devices while preserving a true ten-foot composition on Apple TV.
-    static func homeHeroHeight(for platform: NovaPlatform) -> CGFloat {
-        homeHeroHeight(for: platform, accessibilityText: false)
-    }
-
-    static func homeHeroHeight(for platform: NovaPlatform, accessibilityText: Bool) -> CGFloat {
         switch platform {
-        case .iPhone:  return accessibilityText ? 470 : 390
-        case .iPad:    return accessibilityText ? 560 : 480
+        case .iPhone:  return 620
+        case .iPad, .mac: return 720
         case .appleTV: return 640
         }
     }
@@ -136,7 +138,7 @@ enum PlatformCapabilities {
     static var railPosterScale: CGFloat {
         switch platform {
         case .iPhone:  return 0.66
-        case .iPad:    return 0.78
+        case .iPad, .mac: return 0.78
         case .appleTV: return 1.0
         }
     }

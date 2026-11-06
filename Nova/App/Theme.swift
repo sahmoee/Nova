@@ -33,7 +33,7 @@ enum Theme {
     // device trait. These design tokens are first read during SwiftUI rendering on
     // the main actor, so assume main isolation to read it for this constant.
     static let isPad: Bool = MainActor.assumeIsolated {
-        UIDevice.current.userInterfaceIdiom == .pad
+        PlatformCapabilities.platform == .iPad
     }
     /// iPad is treated as "regular" width (false) so the many `isCompact ? a : b`
     /// branches across the app give iPad the wider treatment automatically.
@@ -41,6 +41,12 @@ enum Theme {
     /// iPhone stays at a tight 0.52; iPad uses a larger 0.72 so posters, type, and
     /// spacing scale up for the bigger canvas without reaching full tvOS size.
     static let uiScale: CGFloat = isPad ? 0.72 : 0.52
+    #elseif os(macOS)
+    /// The native Mac app uses the iPad's regular-width composition and scale:
+    /// sidebar navigation, roomier cards and type sized for a desktop window.
+    static let isPad = true
+    static let isCompact = false
+    static let uiScale: CGFloat = 0.72
     #else
     static let isCompact = true
     static let uiScale: CGFloat = 0.52
@@ -151,14 +157,13 @@ enum Theme {
     // MARK: - Colors
 
     enum Colors {
-        static let background = Color(white: 0.075)
-        static let backgroundElevated = Color(white: 0.115)
+        static let background = Color.black
+        static let backgroundElevated = Color(white: 0.07)
 
-        static let card = Color(white: 0.16)
-        static let cardElevated = Color(white: 0.21)
+        static let card = Color(white: 0.12)
+        static let cardElevated = Color(white: 0.18)
 
-        /// Nova's fixed neutral accent. Artwork never recolors app chrome.
-        static let accent = Color(white: 0.92)
+        static let accent = Color.white
         static let accentSecondary = Color(white: 0.72)
         static let onAccent = Color(white: 0.10)
         static let iconRed = Color.red
@@ -234,16 +239,16 @@ enum Theme {
     // MARK: - Radii
 
     enum Radius {
-        static var card: CGFloat { Theme.scaled(16, min: 12) }
-        static var largeCard: CGFloat { Theme.scaled(22, min: 16) }
-        static var button: CGFloat { Theme.scaled(14, min: 10) }
+        static var card: CGFloat { Theme.scaled(14, min: 12) }
+        static var largeCard: CGFloat { Theme.scaled(20, min: 16) }
+        static var button: CGFloat { Theme.scaled(20, min: 14) }
         static let pill: CGFloat = 999
-        static let poster: CGFloat = 16
+        static let poster: CGFloat = 12
         static let thumb: CGFloat = 12
         /// Compact selectors use the same continuous corners on both platforms.
-        static let chip: CGFloat = 12
-        static let navigationPanel: CGFloat = 16
-        static let navigationItem: CGFloat = 10
+        static let chip: CGFloat = 16
+        static let navigationPanel: CGFloat = 28
+        static let navigationItem: CGFloat = 18
     }
 
     enum Control {
@@ -337,11 +342,11 @@ enum Theme {
     // MARK: - Typography helpers
 
     enum Font {
-        static func heroTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(60), weight: .bold) }
-        static func sectionTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(30), weight: .semibold) }
+        static func heroTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(60), weight: .semibold, design: .serif) }
+        static func sectionTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(30), weight: .semibold, design: .serif) }
         static func cardTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(22), weight: .semibold) }
         static func cardSubtitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(18), weight: .regular) }
-        static func screenTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(56), weight: .semibold) }
+        static func screenTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(56), weight: .semibold, design: .serif) }
         static func eyebrow() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(13), weight: .semibold) }
     }
 }

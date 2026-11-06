@@ -153,11 +153,15 @@ struct LibraryView: View {
                 refreshed.playbackURL = try await env.smb.streamURL(for: remote)
                 library.update(refreshed)
                 selectedItem = refreshed
+                #if !os(macOS)
                 NovaQARuntime.shared.record("flow", "My Nova > SMB source refreshed > \(path)")
+                #endif
             } catch {
                 authenticatedSMBShareIDs.remove(share.id)
                 ToastCenter.shared.show("Couldn't reconnect to \(share.displayName): \(error.localizedDescription)")
+                #if !os(macOS)
                 NovaQARuntime.shared.record("error", "My Nova > SMB reconnect failed > \(error.localizedDescription)")
+                #endif
             }
         }
     }
@@ -195,7 +199,7 @@ struct LibraryView: View {
             .sheet(isPresented: $showStats) {
                 NavigationStack { WatchStatsView() }
             }
-            .fullScreenCover(item: $selectedItem) { item in
+            .novaFullScreenCover(item: $selectedItem) { item in
                 // Present the player as a full-screen cover so no tab bar, sidebar,
                 // or mini-bar remains visible during playback on any platform.
                 NavigationStack { PlayerView(item: item) }
@@ -1857,7 +1861,9 @@ private struct LibraryCategoryManagerView: View {
             .preferredColorScheme(.dark)
         #else
         categoryList
+            #if os(iOS)
             .toolbar { EditButton() }
+            #endif
             .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
                 do { try store.importJSON(from: result.get()) }
                 catch { importError = error.localizedDescription }

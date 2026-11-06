@@ -92,12 +92,14 @@ struct NovaApp: App {
                     Spacer()
                     HStack {
                         Spacer()
+                        #if !os(macOS)
                         if qaEnabled {
                             UnifiedQAReporter(app: "Nova", source: "nova-app", prefix: "NVA",
                                               diagnostics: { environment.qaDiagnostics() })
                                 .padding(.trailing, 16)
                                 .padding(.bottom, 82)
                         }
+                        #endif
                     }
                 }
             }
@@ -112,11 +114,12 @@ struct NovaApp: App {
                 .environmentObject(environment.settings)
                 .novaThemeBoundary()
         }
-        .onChange(of: scenePhase) { _, phase in
-            #if os(iOS)
-            NovaPhoneWatchBridge.shared.sceneChanged()
-            #endif
+        .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
+                CloudSync.shared.pull()
+                #if DEBUG
+                Task { await environment.progress.refreshCloudPlayback() }
+                #endif
                 environment.episodeNotifier.requestAuthorization()
                 Task { await environment.episodeNotifier.checkForNewStreamableEpisodes() }
             } else if phase == .background {
