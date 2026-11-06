@@ -1138,7 +1138,7 @@ struct LibraryView: View {
             .padding(.horizontal, Theme.Spacing.edge)
             .padding(.top, 2)
             .padding(.bottom, 4)
-            .buttonStyle(.plain)
+            .buttonStyle(LibraryQuickActionButtonStyle())
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Spacing.sm) {
@@ -1160,7 +1160,7 @@ struct LibraryView: View {
                 .padding(.horizontal, Theme.Spacing.edge)
                 .padding(.vertical, 2)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(LibraryQuickActionButtonStyle())
         }
     }
 
@@ -1187,10 +1187,6 @@ struct LibraryView: View {
                minHeight: Theme.isCompact ? 42 : Theme.minTouchTarget,
                alignment: .leading)
         .padding(.horizontal, Theme.isCompact ? 7 : Theme.Spacing.sm)
-        .background(Theme.Colors.backgroundElevated,
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous)
-            .strokeBorder(Theme.Colors.separator, lineWidth: 0.5))
         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous))
     }
 
@@ -1901,6 +1897,32 @@ private struct LibraryCategoryManagerView: View {
         .alert("Couldn't Import Categories", isPresented: Binding(
             get: { importError != nil }, set: { if !$0 { importError = nil } }
         )) { Button("OK", role: .cancel) {} } message: { Text(importError ?? "Unknown error") }
+    }
+}
+
+private struct LibraryQuickActionButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous)
+
+        configuration.label
+            .background {
+                if reduceTransparency {
+                    shape.fill(Theme.Colors.backgroundElevated)
+                } else {
+                    shape
+                        .fill(Theme.Colors.backgroundElevated.opacity(0.34))
+                        .glassEffect(.regular.interactive(), in: shape)
+                }
+            }
+            .shadow(color: .black.opacity(configuration.isPressed ? 0.14 : 0.24),
+                    radius: configuration.isPressed ? 4 : 8,
+                    x: 0,
+                    y: configuration.isPressed ? 2 : 4)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+            .animation(reduceMotion ? nil : Theme.Motion.quick, value: configuration.isPressed)
     }
 }
 

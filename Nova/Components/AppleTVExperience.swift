@@ -684,10 +684,12 @@ struct AppleTVProfileButton: View {
             .foregroundStyle(Theme.Colors.textPrimary)
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .background(.thinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
         }
+        #if os(iOS)
+        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+        #else
         .buttonStyle(NovaListRowStyle())
+        #endif
     }
 }
 

@@ -173,9 +173,13 @@ struct NovaHandheldControl: View {
                     }
                 }
             }
+            .shadow(color: providesSurface ? .black.opacity(active ? 0.30 : 0.18) : .clear,
+                    radius: active ? 10 : 6,
+                    x: 0,
+                    y: active ? 5 : 3)
             .overlay {
-                shape.strokeBorder(selected || (focused && enabled) ? Theme.Colors.accent : .white.opacity(active ? 0.38 : contrast == .increased ? 0.45 : providesSurface ? 0.12 : 0),
-                                   lineWidth: selected || (focused && enabled) || contrast == .increased ? 2 : 1)
+                shape.strokeBorder(selected || (focused && enabled) ? Theme.Colors.accent : .white.opacity(contrast == .increased ? 0.45 : 0),
+                                   lineWidth: selected || (focused && enabled) || contrast == .increased ? 2 : 0)
                     .allowsHitTesting(false)
             }
             .contentShape(shape)
