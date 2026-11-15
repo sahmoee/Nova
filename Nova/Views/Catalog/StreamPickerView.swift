@@ -71,16 +71,7 @@ struct StreamPickerView: View {
 
             switch state {
             case .loading:
-              ScrollView {
-                VStack(spacing: Theme.Spacing.md) {
-                    LoadingView(message: loadingMessage, systemImage: "antenna.radiowaves.left.and.right")
-                    addonProgressPanel
-                        .padding(.horizontal, Theme.Spacing.edge)
-                    streamSkeletons.padding(.horizontal, Theme.Spacing.edge)
-                    Button("Cancel") { cancelWork(); dismiss() }
-                        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
-                }
-              }
+                loadingContent
             case .empty:
                 EmptyStateView(
                     systemImage: emptyIcon,
@@ -144,24 +135,46 @@ struct StreamPickerView: View {
         return total > 0 ? "Checking sources · \(finished) of \(total)" : "Finding streams…"
     }
 
-    private var streamSkeletons: some View {
-        VStack(spacing: Theme.Spacing.sm) {
-            ForEach(0..<3, id: \.self) { _ in
-                HStack(spacing: Theme.Spacing.md) {
-                    RoundedRectangle(cornerRadius: 9).fill(Theme.Colors.card).frame(width: 72, height: 46)
-                    VStack(alignment: .leading, spacing: 8) {
-                        RoundedRectangle(cornerRadius: 5).fill(Theme.Colors.card).frame(height: 16)
-                        RoundedRectangle(cornerRadius: 5).fill(Theme.Colors.card).frame(width: 190, height: 12)
+    private var loadingContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                    PosterImage(url: catalog.posterURL,
+                                width: Theme.scaled(124, min: 64),
+                                height: Theme.scaled(186, min: 96), title: catalog.title)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Finding streams")
+                            .font(.appFont(15, weight: .semibold))
+                            .foregroundStyle(Theme.Colors.textSecondary)
+                        Text(titleLine)
+                            .font(Theme.Font.sectionTitle())
+                            .foregroundStyle(Theme.Colors.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(Theme.Spacing.sm)
-                .cinematicGlass(radius: Theme.Radius.card)
-                .shimmering()
+                .accessibilityElement(children: .combine)
+
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityHidden(true)
+                    Text(loadingMessage)
+                        .font(.appFont(16))
+                        .foregroundStyle(Theme.Colors.textSecondary)
+                }
+                .padding(.vertical, Theme.Spacing.sm)
+
+                addonProgressPanel
+
+                Button("Cancel") { cancelWork(); dismiss() }
+                    .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                    .padding(.top, Theme.Spacing.sm)
             }
+            .frame(maxWidth: Theme.contentMaxWidth(980), alignment: .leading)
+            .padding(Theme.Spacing.edge)
+            .frame(maxWidth: .infinity, alignment: .top)
         }
-        .frame(maxWidth: Theme.contentMaxWidth(980))
-        .accessibilityHidden(true)
     }
 
     /// The cause of an empty result drives the icon, message, and suggested action.
@@ -778,9 +791,11 @@ struct StreamPickerView: View {
     @ViewBuilder
     private var addonProgressPanel: some View {
         if !addonProgress.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
+            let finished = addonProgress.values.filter { $0.phase != .started }.count
+            let total = isSearching ? max(env.addonStore.streamAddons.count, addonProgress.count) : addonProgress.count
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 HStack {
-                    Text("Source progress")
+                    Text("Sources · \(finished) of \(total)")
                         .font(.appFont(16, weight: .bold))
                         .foregroundStyle(Theme.Colors.textSecondary)
                     Spacer()
@@ -792,33 +807,64 @@ struct StreamPickerView: View {
                             .disabled(isSearching || resolvingStreamID != nil)
                     }
                 }
-                let finished = addonProgress.values.filter { $0.phase != .started }.count
-                ProgressView(value: Double(finished), total: Double(max(addonProgress.count, 1)))
+                ProgressView(value: Double(finished), total: Double(max(total, 1)))
                     .tint(Theme.Colors.accent)
                     .accessibilityLabel("Sources checked")
-                    .accessibilityValue("\(finished) of \(addonProgress.count)")
+                    .accessibilityValue("\(finished) of \(total)")
                 ForEach(addonProgress.values.sorted(by: { $0.addonName < $1.addonName }), id: \.addonID) { progress in
-                    HStack(spacing: 8) {
-                        Image(systemName: progressIcon(progress.phase))
-                            .foregroundStyle(progressColor(progress.phase))
-                        Text(progress.addonName)
-                            .font(.appFont(15, weight: .semibold))
-                            .foregroundStyle(Theme.Colors.textPrimary)
-                        Spacer()
-                        if progress.phase == .succeeded {
-                            Text("\(progress.streams.count) · \(progress.latencyMS ?? 0) ms")
-                        } else if let message = progress.message {
-                            Text(message).lineLimit(1)
-                        } else {
-                            Text("Searching…")
+                    ViewThatFits(in: .horizontal) {
+                        if !dynamicTypeSize.isAccessibilitySize {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                sourceName(progress)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 8)
+                                Text(progressStatus(progress))
+                                    .fixedSize()
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            sourceName(progress)
+                            Text(progressStatus(progress))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.leading, 24)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .font(.appFont(14))
                     .foregroundStyle(Theme.Colors.textTertiary)
+                    .accessibilityElement(children: .combine)
                 }
             }
-            .padding(Theme.Spacing.sm)
+            .padding(Theme.scaled(20, min: 16))
             .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+        }
+    }
+
+    private func sourceName(_ progress: AddonStreamProgress) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: progressIcon(progress.phase))
+                .foregroundStyle(progressColor(progress.phase))
+                .accessibilityHidden(true)
+            Text(progress.addonName)
+                .font(.appFont(15, weight: .semibold))
+                .foregroundStyle(Theme.Colors.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func progressStatus(_ progress: AddonStreamProgress) -> String {
+        switch progress.phase {
+        case .started:
+            return "Searching…"
+        case .succeeded:
+            let count = progress.streams.count
+            let result = count == 1 ? "1 stream" : "\(count) streams"
+            if let latency = progress.latencyMS { return "\(result) · \(latency) ms" }
+            return result
+        case .failed:
+            return progress.message.map { "Failed: \($0)" } ?? "Failed"
+        case .circuitOpen:
+            return progress.message.map { "Unavailable: \($0)" } ?? "Unavailable"
         }
     }
 
