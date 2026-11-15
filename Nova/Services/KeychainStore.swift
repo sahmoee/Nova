@@ -31,26 +31,36 @@ enum KeychainError: LocalizedError {
 /// secrets from inside SwiftUI view bodies, so uncached reads froze the Mac app's
 /// Settings screen. Entries expire after a minute so changes that arrive through iCloud
 /// Keychain still show up, and every local write or delete invalidates immediately.
-private final class KeychainReadCache: @unchecked Sendable {
+final class KeychainReadCache: @unchecked Sendable {
     static let shared = KeychainReadCache()
     private let lock = NSLock()
     private var entries: [String: (result: Result<String, KeychainError>, at: Date)] = [:]
-    private let ttl: TimeInterval = 60
+    private let ttl: TimeInterval
+    private let now: () -> Date
+
+    init(ttl: TimeInterval = 60, now: @escaping () -> Date = Date.init) {
+        self.ttl = ttl
+        self.now = now
+    }
 
     func value(for key: String) -> Result<String, KeychainError>? {
         lock.lock(); defer { lock.unlock() }
-        guard let entry = entries[key], Date().timeIntervalSince(entry.at) < ttl else { return nil }
+        guard let entry = entries[key], now().timeIntervalSince(entry.at) < ttl else { return nil }
         return entry.result
     }
 
     func store(_ result: Result<String, KeychainError>, for key: String) {
-        // Only cache definitive answers, never transient failures.
+        // Throttle repeated prompts on denied or unavailable interaction. All
+        // entries expire, and local writes/deletes invalidate immediately.
         switch result {
         case .success, .failure(.itemNotFound): break
+        #if os(macOS)
+        case .failure(.unexpectedStatus(let status)) where status == errSecUserCanceled || status == errSecAuthFailed || status == errSecInteractionNotAllowed: break
+        #endif
         default: return
         }
         lock.lock(); defer { lock.unlock() }
-        entries[key] = (result, Date())
+        entries[key] = (result, now())
     }
 
     func invalidate(_ key: String) {
@@ -118,6 +128,11 @@ struct KeychainStore {
     }
 
     // MARK: - Read
+
+    /// Called only for an explicit user retry after an interaction failure.
+    func retryRead(for account: String) {
+        KeychainReadCache.shared.invalidate(service + "|" + account)
+    }
 
     func get(_ account: String) -> String? {
         try? getResult(account).get()

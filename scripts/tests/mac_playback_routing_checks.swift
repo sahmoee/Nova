@@ -16,7 +16,7 @@ struct RoutingChecks {
         for (index, raw) in urls.enumerated() {
             let item = MediaItem(playbackURL: URL(string: raw)!)
             for preference in BuiltInPlayer.allCases {
-                #if targetEnvironment(macCatalyst) || os(macOS)
+                #if targetEnvironment(macCatalyst)
                 precondition(!PlaybackEngineRouter.shouldUseVLC(for: item, preference: preference))
                 #else
                 let expected = preference.forcesVLC || index >= 2
@@ -25,18 +25,22 @@ struct RoutingChecks {
                 count += 1
             }
         }
-        #if targetEnvironment(macCatalyst) || os(macOS)
+        #if targetEnvironment(macCatalyst)
         precondition(BuiltInPlayer.availableCases == [.appleNative])
         precondition(!BuiltInPlayer.allowsPreferenceSelection, "Mac engine row cannot write cloud preferences")
         precondition(!PlaybackEngineRouter.shouldHandOffToExternalPlayer(preferred: true))
         #else
         precondition(BuiltInPlayer.availableCases == BuiltInPlayer.allCases)
         precondition(BuiltInPlayer.allowsPreferenceSelection)
+        #if os(macOS)
+        precondition(!PlaybackEngineRouter.shouldHandOffToExternalPlayer(preferred: true))
+        #else
         precondition(PlaybackEngineRouter.shouldHandOffToExternalPlayer(preferred: true))
         #endif
+        #endif
         precondition(!PlaybackEngineRouter.shouldHandOffToExternalPlayer(preferred: false))
-        precondition(PlaybackEngineRouter.macPlaybackFailureGuidance.contains("MKV"))
-        precondition(PlaybackEngineRouter.macPlaybackFailureGuidance.contains("embedded VLC is unavailable"))
+        precondition(PlaybackEngineRouter.macPlaybackFailureGuidance.contains("VLC"))
+        precondition(!PlaybackEngineRouter.macPlaybackFailureGuidance.contains("unavailable"))
         print("Passed \(count + 6) playback routing checks")
     }
 }

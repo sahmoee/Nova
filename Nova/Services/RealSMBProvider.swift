@@ -18,6 +18,14 @@ actor RealSMBProvider: SMBProviding {
     private var client: SMB2Manager?
     private var connectedShare: SMBShare?
 
+    private func savedPassword(for account: String) throws -> String {
+        switch KeychainStore.shared.getResult(account) {
+        case .success(let password): return password
+        case .failure(.itemNotFound): return ""
+        case .failure(let error): throw error
+        }
+    }
+
     // MARK: - Connect
 
     func connect(to share: SMBShare) async throws {
@@ -33,7 +41,7 @@ actor RealSMBProvider: SMBProviding {
         guard let url = URL(string: "smb://\(host)") else { throw SMBError.hostUnreachable }
 
         // Credentials from Keychain (empty username => guest).
-        let rawPassword = KeychainStore.shared.get(share.keychainAccount) ?? ""
+        let rawPassword = try savedPassword(for: share.keychainAccount)
         // Trim stray leading/trailing whitespace that a text field can capture, which
         // would make a correct-looking password fail authentication.
         let password = rawPassword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -73,7 +81,7 @@ actor RealSMBProvider: SMBProviding {
         }
         guard let url = URL(string: "smb://\(trimmed)") else { throw SMBError.hostUnreachable }
 
-        let password = KeychainStore.shared.get(keychainAccount) ?? ""
+        let password = try savedPassword(for: keychainAccount)
         let user = username.isEmpty ? "guest" : username
         if !username.isEmpty && password.isEmpty {
             throw SMBError.passwordMissing

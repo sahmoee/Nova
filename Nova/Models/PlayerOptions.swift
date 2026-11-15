@@ -32,17 +32,16 @@ enum BuiltInPlayer: String, CaseIterable, Codable, Identifiable {
 
     /// Keep persisted engine values portable, but offer only engines shipped on this platform.
     static var availableCases: [BuiltInPlayer] {
-        #if targetEnvironment(macCatalyst) || os(macOS)
+        #if targetEnvironment(macCatalyst)
         return [.appleNative]
         #else
         return allCases
         #endif
     }
 
-    /// Mac engine availability is informational and must not overwrite the
-    /// cross-device playback preferences used by iPhone/iPad and Apple TV.
+    /// Catalyst engine availability must not overwrite cross-device preferences.
     static var allowsPreferenceSelection: Bool {
-        #if targetEnvironment(macCatalyst) || os(macOS)
+        #if targetEnvironment(macCatalyst)
         return false
         #else
         return true

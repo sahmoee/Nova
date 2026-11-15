@@ -161,11 +161,18 @@ struct AccountsView: View {
     }
 
     private var realDebridDetail: String {
-        KeychainStore.shared.realDebridToken == nil ? "Log in" : "Connected · Log out"
+        switch KeychainStore.shared.getResult(KeychainStore.realDebridTokenAccount) {
+        case .success: return "Connected · Log out"
+        case .failure(.itemNotFound): return "Log in"
+        case .failure: return "Keychain access unavailable"
+        }
     }
 
     private var realDebridStatusColor: Color {
-        KeychainStore.shared.realDebridToken == nil ? Theme.Colors.textTertiary : Theme.Colors.success
+        switch KeychainStore.shared.getResult(KeychainStore.realDebridTokenAccount) {
+        case .success: return Theme.Colors.success
+        case .failure: return Theme.Colors.textTertiary
+        }
     }
 
     private func credentialRow(icon: String,

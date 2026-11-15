@@ -122,7 +122,7 @@ struct PlayerSettingsView: View {
     }
 
     private var builtInPlayerExplanation: String {
-        #if targetEnvironment(macCatalyst) || os(macOS)
+        #if targetEnvironment(macCatalyst)
         return "This Mac build uses Apple playback for MP4, MOV, and HLS. Embedded VLC is unavailable in this build; MKV and other unsupported formats need an external player."
         #else
         return "How video plays inside Nova. Automatic picks the best engine for each file."

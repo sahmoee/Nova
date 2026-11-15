@@ -12,7 +12,7 @@ import Foundation
 
 enum PlaybackEngineRouter {
 
-    static let macPlaybackFailureGuidance = "This Mac build uses Apple playback. MKV, AVI and other unsupported formats may need a compatible source or a separately installed player; embedded VLC is unavailable in this build."
+    static let macPlaybackFailureGuidance = "Try VLC or Apple playback, choose a different engine in Settings › Playback › Player, or try another source."
 
     /// Imported preferences must not send a Mac stream into iOS-only URL schemes.
     static func shouldHandOffToExternalPlayer(preferred: Bool) -> Bool {
@@ -29,8 +29,8 @@ enum PlaybackEngineRouter {
     /// Whether to use the VLC engine for this item, honoring the user's preferred
     /// built-in player profile (which can force VLC or force AVPlayer).
     static func shouldUseVLC(for item: MediaItem, preference: BuiltInPlayer = .auto) -> Bool {
-        #if targetEnvironment(macCatalyst) || os(macOS)
-        // Probe actual content even for extensionless/transcoded provider URLs.
+        #if targetEnvironment(macCatalyst)
+        // Catalyst does not embed VLC.
         return false
         #else
         // Explicit user choices win, except that AVPlayer can't open formats it doesn't

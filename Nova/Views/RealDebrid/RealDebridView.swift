@@ -18,6 +18,7 @@ struct RealDebridView: View {
     @State private var statusMessage: String?
     @State private var isError = false
     @State private var isWorking = false
+    @State private var credentialUnavailable = false
 
     // Browser device-code flow.
     @State private var rdDeviceCode: RDDeviceCode?
@@ -93,14 +94,26 @@ struct RealDebridView: View {
                 .frame(maxWidth: Theme.isCompact ? .infinity : 300)
                 .alert("Log Out of Real-Debrid?", isPresented: $confirmingRemoveToken) {
                     Button("Log Out", role: .destructive) {
-                        try? KeychainStore.shared.clearRealDebridToken()
-                        user = nil
-                        statusMessage = "Logged out."
-                        isError = false
+                        do {
+                            try KeychainStore.shared.clearRealDebridToken()
+                            user = nil
+                            statusMessage = "Logged out."
+                            isError = false
+                        } catch {
+                            statusMessage = "Couldn’t remove the saved credential. Check Keychain access and try again."
+                            isError = true
+                        }
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text("You'll be signed out of Real-Debrid on this device until you connect again.")
+                }
+            } else if credentialUnavailable {
+                Text("Nova couldn’t access the saved credential. It has not been removed. Check Keychain access, then try again.")
+                    .foregroundStyle(Theme.Colors.textSecondary)
+                FocusableButton(title: "Retry Keychain Access", systemImage: "arrow.clockwise") {
+                    KeychainStore.shared.retryRead(for: KeychainStore.realDebridTokenAccount)
+                    Task { await loadAccountIfPossible() }
                 }
             } else if let device = rdDeviceCode {
                 // Browser device-code flow in progress.
@@ -247,14 +260,27 @@ struct RealDebridView: View {
     // MARK: - Actions
 
     private func loadAccountIfPossible() async {
-        guard hasToken else { return }
-        await connectUsingStoredToken()
+        switch KeychainStore.shared.getResult(KeychainStore.realDebridTokenAccount) {
+        case .success:
+            credentialUnavailable = false
+            await connectUsingStoredToken()
+        case .failure(.itemNotFound):
+            credentialUnavailable = false
+        case .failure:
+            credentialUnavailable = true
+        }
     }
 
     private func connect() async {
         let trimmed = tokenText.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
-        try? KeychainStore.shared.setRealDebridToken(trimmed)
+        do {
+            try KeychainStore.shared.setRealDebridToken(trimmed)
+        } catch {
+            statusMessage = "Couldn’t save the credential. Check Keychain access and try again."
+            isError = true
+            return
+        }
         await connectUsingStoredToken()
         if user != nil { tokenText = "" }
     }
@@ -313,7 +339,17 @@ struct RealDebridView: View {
                     clientSecret: creds.clientSecret,
                     deviceCode: device.deviceCode
                 ) {
-                    try? KeychainStore.shared.setRealDebridToken(token)
+                    do {
+                        try KeychainStore.shared.setRealDebridToken(token)
+                    } catch {
+                        await MainActor.run {
+                            rdDeviceCode = nil
+                            rdPollTask = nil
+                            statusMessage = "Couldn’t save the credential. Check Keychain access and try again."
+                            isError = true
+                        }
+                        return
+                    }
                     await MainActor.run {
                         rdDeviceCode = nil
                         rdPollTask = nil
