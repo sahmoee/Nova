@@ -67,6 +67,7 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
 
     private var saveTask: Task<Void, Never>?
     private var hasScrobbledStart = false
+    private var trackingSessionID = UUID().uuidString
     private var lastScrobbleProgress: Double = 0
     private var didApplyResume = false
     private var didAttemptAutomaticSubtitles = false
@@ -622,6 +623,7 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
 
     /// Restarts the current title from the beginning without leaving the player.
     func restartFromBeginning() {
+        if didFinish { trackingSessionID = UUID().uuidString; didFinish = false }
         progressStore?.reset(for: item)
         seek(to: 0)
     }
@@ -633,8 +635,11 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
         if action == .start { hasScrobbledStart = true }
         let pct = progressPercent
         let ep = item.episode
+        let playbackDuration = duration
+        let sessionID = trackingSessionID
         Task.detached {
-            await trackers.scrobble(action: action, contentID: contentID, episode: ep, progress: pct)
+            await trackers.scrobble(action: action, contentID: contentID, episode: ep,
+                                    progress: pct, duration: playbackDuration, sessionID: sessionID)
         }
     }
 

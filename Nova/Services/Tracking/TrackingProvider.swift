@@ -123,11 +123,21 @@ final class TrackingHub: Sendable {
     func scrobble(action: ScrobbleAction,
                   contentID: ContentID,
                   episode: EpisodeRef?,
-                  progress: Double) async -> Bool {
+                  progress: Double,
+                  duration: Double? = nil,
+                  sessionID: String? = nil) async -> Bool {
         var any = false
-        for p in await connectedProviders() {
-            if await p.scrobble(action: action, contentID: contentID,
-                                episode: episode, progress: progress) { any = true }
+        for provider in await connectedProviders() {
+            let accepted: Bool
+            if let nova = provider as? NovaTrackingProvider {
+                accepted = await nova.scrobble(action: action, contentID: contentID,
+                                               episode: episode, progress: progress,
+                                               duration: duration, sessionID: sessionID)
+            } else {
+                accepted = await provider.scrobble(action: action, contentID: contentID,
+                                                   episode: episode, progress: progress)
+            }
+            if accepted { any = true }
         }
         return any
     }
@@ -181,8 +191,12 @@ actor NovaTrackingProvider {
     private let session: URLSession
     private let decoder = JSONDecoder()
     private let config = AppConfig.shared
+    private let defaults: UserDefaults
 
-    init(session: URLSession = AppNetworking.shared) { self.session = session }
+    init(session: URLSession = AppNetworking.shared, defaults: UserDefaults = .standard) {
+        self.session = session
+        self.defaults = defaults
+    }
 
     private var baseURLString: String { config.novaTrackerBaseURL ?? Self.placeholderBaseURL }
     private var base: URL? { URL(string: baseURLString) }
@@ -221,7 +235,7 @@ actor NovaTrackingProvider {
             return generated
         }
         let linkedKey = "novaTracker.linkedCloudIdentity.v1"
-        if UserDefaults.standard.string(forKey: linkedKey) == external { return }
+        if defaults.string(forKey: linkedKey) == external { return }
         var req = URLRequest(url: base.appendingPathComponent("v1/account/link"))
         req.httpMethod = "POST"; req.timeoutInterval = 20
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -231,7 +245,7 @@ actor NovaTrackingProvider {
               (resp as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true,
               let acct = try? decoder.decode(NovaAccountResponse.self, from: data) else { return }
         config.set(acct.token, for: .novaTrackerToken)
-        UserDefaults.standard.set(external, forKey: linkedKey)
+        defaults.set(external, forKey: linkedKey)
     }
 
     private func registerAnonymous() async -> Bool {
@@ -254,26 +268,26 @@ actor NovaTrackingProvider {
         return nil
     }
     private func cachedStatuses() -> [String: String] {
-        UserDefaults.standard.dictionary(forKey: "\(cacheKeyPrefix).status") as? [String: String] ?? [:]
+        defaults.dictionary(forKey: "\(cacheKeyPrefix).status") as? [String: String] ?? [:]
     }
     private func cachedRatings() -> [String: Int] {
-        UserDefaults.standard.dictionary(forKey: "\(cacheKeyPrefix).rating") as? [String: Int] ?? [:]
+        defaults.dictionary(forKey: "\(cacheKeyPrefix).rating") as? [String: Int] ?? [:]
     }
     private func writeCachedStatus(_ key: String?, _ status: String?) {
         guard let key else { return }
         var d = cachedStatuses(); if let status, status != "none" { d[key] = status } else { d[key] = nil }
-        UserDefaults.standard.set(d, forKey: "\(cacheKeyPrefix).status")
+        defaults.set(d, forKey: "\(cacheKeyPrefix).status")
     }
     private func writeCachedRating(_ key: String?, _ rating: Int?) {
         guard let key else { return }
         var d = cachedRatings(); if let rating, rating > 0 { d[key] = rating } else { d[key] = nil }
-        UserDefaults.standard.set(d, forKey: "\(cacheKeyPrefix).rating")
+        defaults.set(d, forKey: "\(cacheKeyPrefix).rating")
     }
 
     /// Pull everything changed since the last sync into the local cache. Best-effort.
     func sync() async {
         guard await ensureAccount(), let base else { return }
-        let since = UserDefaults.standard.double(forKey: "\(cacheKeyPrefix).lastSync")
+        let since = defaults.double(forKey: "\(cacheKeyPrefix).lastSync")
         var comps = URLComponents(url: base.appendingPathComponent("v1/sync/pull"), resolvingAgainstBaseURL: false)
         comps?.queryItems = [URLQueryItem(name: "since", value: String(Int(since)))]
         guard let url = comps?.url else { return }
@@ -284,7 +298,7 @@ actor NovaTrackingProvider {
               let pull = try? decoder.decode(NovaPullResponse.self, from: data) else { return }
         for row in pull.statuses ?? [] { writeCachedStatus(row.key, row.status) }
         for row in pull.ratings ?? [] { writeCachedRating(row.key, row.rating) }
-        UserDefaults.standard.set(pull.now ?? Date().timeIntervalSince1970 * 1000, forKey: "\(cacheKeyPrefix).lastSync")
+        defaults.set(pull.now ?? Date().timeIntervalSince1970 * 1000, forKey: "\(cacheKeyPrefix).lastSync")
     }
 
     func signOut() { config.set(nil, for: .novaTrackerToken) }
@@ -323,9 +337,17 @@ actor NovaTrackingProvider {
     @discardableResult
     func scrobble(action: ScrobbleAction, contentID: ContentID,
                   episode: EpisodeRef?, progress: Double) async -> Bool {
+        await scrobble(action: action, contentID: contentID, episode: episode,
+                       progress: progress, duration: nil, sessionID: nil)
+    }
+
+    func scrobble(action: ScrobbleAction, contentID: ContentID, episode: EpisodeRef?,
+                  progress: Double, duration: Double?, sessionID: String?) async -> Bool {
         guard await ensureAccount() else { return false }
         var body: [String: Any] = ["ids": ids(contentID), "type": mediaType(contentID), "progress": progress]
         if let episode { body["season"] = episode.season; body["number"] = episode.number }
+        if let duration, duration.isFinite, duration > 0 { body["duration"] = duration }
+        if let sessionID { body["sessionId"] = sessionID }
         return await post("v1/scrobble/\(action.rawValue)", body: body)
     }
 
@@ -404,8 +426,33 @@ private struct NovaPullResponse: Codable {
     let statuses: [NovaPullRow]?
     let ratings: [NovaPullRow]?
 }
-private struct NovaItemResponse: Codable {
-    let status: String?; let rating: Int?; let watched: Bool?; let position: Double?; let duration: Double?
+struct NovaItemResponse: Decodable {
+    let status: String?
+    let rating: Int?
+    let watched: Bool?
+    let position: Double?
+    let duration: Double?
+
+    enum CodingKeys: String, CodingKey { case status, rating, watched, position, duration }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        status = try values.decodeIfPresent(String.self, forKey: .status)
+        rating = try values.decodeIfPresent(Int.self, forKey: .rating)
+        position = try values.decodeIfPresent(Double.self, forKey: .position)
+        duration = try values.decodeIfPresent(Double.self, forKey: .duration)
+        if let boolean = try? values.decode(Bool.self, forKey: .watched) {
+            watched = boolean
+        } else if let numeric = try? values.decode(Int.self, forKey: .watched), numeric == 0 || numeric == 1 {
+            watched = numeric == 1
+        } else if !values.contains(.watched) {
+            watched = nil
+        } else if try values.decodeNil(forKey: .watched) {
+            watched = nil
+        } else {
+            throw DecodingError.dataCorruptedError(forKey: .watched, in: values, debugDescription: "Expected a Boolean or 0/1")
+        }
+    }
 }
 
 struct NovaTrackerStats: Codable, Sendable {
@@ -531,9 +578,65 @@ extension NovaTrackingProvider {
     }
 
     func customLists() async -> [NovaTrackerList] {
-        guard await ensureAccount(), let (data, response) = try? await get("v1/lists"),
-              (200...299).contains(response.statusCode) else { return [] }
-        return (try? decoder.decode(NovaTrackerListsResponse.self, from: data).items) ?? []
+        (try? await loadCustomLists()) ?? []
+    }
+
+    func loadCustomLists() async throws -> [NovaTrackerList] {
+        guard await ensureAccount() else { throw TraktError.notAuthenticated }
+        let (data, response) = try await get("v1/lists")
+        guard (200...299).contains(response.statusCode) else { throw TraktError.http(response.statusCode) }
+        return try decoder.decode(NovaTrackerListsResponse.self, from: data).items
+    }
+
+    func customListItems(_ listID: String) async throws -> [CatalogItem] {
+        guard await ensureAccount() else { throw TraktError.notAuthenticated }
+        let (data, response) = try await get("v1/lists/\(listID)")
+        guard (200...299).contains(response.statusCode) else { throw TraktError.http(response.statusCode) }
+        let list = try decoder.decode(NovaStatusListResponse.self, from: data)
+        return list.items.compactMap { row in
+            guard let title = row.title, row.tmdb != nil || row.imdb != nil else { return nil }
+            let type: ContentType = row.media_type == "movie" ? .movie : .series
+            return CatalogItem(contentID: ContentID(imdb: row.imdb, tmdb: row.tmdb, trakt: nil, type: type),
+                               title: title, year: row.year)
+        }
+    }
+
+    func renameCustomList(_ listID: String, name: String) async -> Bool {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, await ensureAccount() else { return false }
+        return await listMutation("v1/lists/\(listID)", method: "PATCH", body: ["name": name])
+    }
+
+    func deleteCustomList(_ listID: String) async -> Bool {
+        guard await ensureAccount() else { return false }
+        return await listMutation("v1/lists/\(listID)", method: "DELETE")
+    }
+
+    func remove(_ item: CatalogItem, fromCustomList listID: String) async -> Bool {
+        guard await ensureAccount(), let key = contentCacheKey(item.contentID), let base else { return false }
+        var components = URLComponents(url: base.appendingPathComponent("v1/lists/items"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [.init(name: "listId", value: listID), .init(name: "key", value: key)]
+        guard let url = components?.url else { return false }
+        return await listMutation(url: url, method: "DELETE")
+    }
+
+    private func listMutation(_ path: String, method: String, body: [String: Any]? = nil) async -> Bool {
+        guard let url = base?.appendingPathComponent(path) else { return false }
+        return await listMutation(url: url, method: method, body: body)
+    }
+
+    private func listMutation(url: URL, method: String, body: [String: Any]? = nil) async -> Bool {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 20
+        for (key, value) in authHeaders() { request.setValue(value, forHTTPHeaderField: key) }
+        if let body {
+            guard let data = try? JSONSerialization.data(withJSONObject: body) else { return false }
+            request.httpBody = data
+        }
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { return false }
+        return (200...299).contains(http.statusCode)
     }
 
     func watchHistory() async -> [NovaTrackerHistoryItem] {

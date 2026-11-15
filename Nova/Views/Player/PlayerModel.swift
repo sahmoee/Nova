@@ -61,6 +61,7 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     private var endObserver: NSObjectProtocol?
     private var lastScrobbleProgress: Double = -1
     private var hasScrobbledStart = false
+    private var trackingSessionID = UUID().uuidString
     private var localSubtitleFiles: [String: URL] = [:]   // subtitle id -> local vtt file
     private var lastTimeControlStatus: AVPlayer.TimeControlStatus?
     private var didAttemptAutomaticSubtitles = false
@@ -420,8 +421,11 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
         if action == .start { hasScrobbledStart = true }
         let pct = progressPercent
         let ep = item.episode
+        let playbackDuration = duration
+        let sessionID = trackingSessionID
         Task.detached {
-            await trackers.scrobble(action: action, contentID: contentID, episode: ep, progress: pct)
+            await trackers.scrobble(action: action, contentID: contentID, episode: ep,
+                                    progress: pct, duration: playbackDuration, sessionID: sessionID)
         }
     }
 

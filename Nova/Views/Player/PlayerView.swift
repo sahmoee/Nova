@@ -52,6 +52,7 @@ struct PlayerView: View {
     // return we ask the viewer how far they got and update progress/watched accordingly.
     @State private var didOpenExternal = false
     @State private var showExternalReturnPrompt = false
+    @State private var externalTrackingSessionID = UUID().uuidString
 
     init(item: MediaItem, series: CatalogItem? = nil,
          onStreamExpired: (() -> Void)? = nil, autoResume: Bool = false) {
@@ -362,7 +363,10 @@ struct PlayerView: View {
         }
         if let cid = item.contentID {
             let ep = item.episode
-            Task { await env.trackers.scrobble(action: .stop, contentID: cid, episode: ep, progress: percent) }
+            let duration = item.duration
+            let sessionID = externalTrackingSessionID
+            Task { await env.trackers.scrobble(action: .stop, contentID: cid, episode: ep,
+                                               progress: percent, duration: duration, sessionID: sessionID) }
         }
         dismiss()
     }

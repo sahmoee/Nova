@@ -274,6 +274,7 @@ private struct NovaTrackerDashboardView: View {
     @State private var lists: [NovaTrackerList] = []
     @State private var newListName = ""
     @State private var loading = true
+    @State private var listsUnavailable = false
     #if os(iOS)
     @State private var exportDocument: NovaTrackerBackupDocument?
     @State private var exporting = false
@@ -350,8 +351,15 @@ private struct NovaTrackerDashboardView: View {
 
     private var listRows: [AnyView] {
         var rows = lists.map { list in
-            AnyView(SettingsRow(icon: "list.bullet", color: Theme.Colors.iconSilver,
-                                title: list.name, detail: "\(list.itemCount) titles", showsChevron: false))
+            AnyView(NavigationLink {
+                NovaTrackerListView(list: list) { await reloadLists() }
+            } label: {
+                SettingsRow(icon: "list.bullet", color: Theme.Colors.iconSilver,
+                            title: list.name, detail: "\(list.itemCount) titles", showsChevron: true)
+            }.buttonStyle(.plain))
+        }
+        if listsUnavailable {
+            rows.append(AnyView(Button("Lists unavailable. Retry") { Task { await reloadLists() } }))
         }
         rows.append(AnyView(HStack {
             TextField("New list name", text: $newListName)
@@ -446,9 +454,18 @@ private struct NovaTrackerDashboardView: View {
         loading = true
         async let loadedStats = env.novaTracker.trackerStats()
         async let loadedActivity = env.novaTracker.recentActivity()
-        async let loadedLists = env.novaTracker.customLists()
+        async let loadedLists: Void = reloadLists()
         let result = await (loadedStats, loadedActivity, loadedLists)
-        stats = result.0; activity = result.1; lists = result.2; loading = false
+        stats = result.0; activity = result.1; loading = false
+    }
+
+    private func reloadLists() async {
+        do {
+            lists = try await env.novaTracker.loadCustomLists()
+            listsUnavailable = false
+        } catch {
+            listsUnavailable = true
+        }
     }
 
     private func createList() async {
@@ -458,13 +475,145 @@ private struct NovaTrackerDashboardView: View {
             return
         }
         newListName = ""
-        lists = await env.novaTracker.customLists()
+        await reloadLists()
     }
 
     private func activityIcon(_ kind: String) -> String {
         if kind == "rating" { return "star.fill" }
         if kind.hasPrefix("scrobble") { return "play.circle.fill" }
         return "checkmark.circle.fill"
+    }
+}
+
+private struct NovaTrackerListView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @Environment(\.dismiss) private var dismiss
+    let list: NovaTrackerList
+    let onChanged: @MainActor () async -> Void
+
+    @State private var name: String
+    @State private var savedName: String
+    @State private var items: [CatalogItem] = []
+    @State private var loading = true
+    @State private var working = false
+    @State private var error: String?
+    @State private var confirmingDelete = false
+
+    init(list: NovaTrackerList, onChanged: @escaping @MainActor () async -> Void) {
+        self.list = list
+        self.onChanged = onChanged
+        _name = State(initialValue: list.name)
+        _savedName = State(initialValue: list.name)
+    }
+
+    var body: some View {
+        SettingsScreen(title: savedName) {
+            SettingsGroup(header: "List", rows: [AnyView(nameRow), AnyView(deleteButton)])
+            SettingsGroup(header: "Titles", rows: titleRows)
+        }
+        .task { await reload() }
+        .alert("Delete this list?", isPresented: $confirmingDelete) {
+            Button("Delete List", role: .destructive) { Task { await deleteList() } }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("The titles remain in Nova. This list will be removed from Nova Tracker.")
+        }
+    }
+
+    private var nameRow: some View {
+        HStack {
+            TextField("List name", text: $name)
+                .accessibilityLabel("List name")
+            Button("Rename") { Task { await rename() } }
+                .disabled(working || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name == savedName)
+        }
+        .padding(.horizontal, SettingsMetrics.rowSpacing)
+        .padding(.vertical, 8)
+    }
+
+    private var deleteButton: some View {
+        Button(role: .destructive) { confirmingDelete = true } label: {
+            SettingsRow(icon: "trash", color: Theme.Colors.iconRed,
+                        title: "Delete List", detail: "Titles stay in Nova", showsChevron: false)
+        }
+        .disabled(working)
+    }
+
+    private var titleRows: [AnyView] {
+        var rows: [AnyView] = []
+        if loading { rows.append(AnyView(ProgressView("Loading titles…"))) }
+        if let error {
+            rows.append(AnyView(HStack {
+                Text(error)
+                Button("Retry") { Task { await reload() } }
+            }.padding(.horizontal, SettingsMetrics.rowSpacing)))
+        } else if !loading && items.isEmpty {
+            rows.append(AnyView(Text("No titles in this list").padding(.horizontal, SettingsMetrics.rowSpacing)))
+        }
+        rows.append(contentsOf: items.map { item in
+            AnyView(HStack {
+                NavigationLink { ContentDetailView(item: item) } label: {
+                    SettingsRow(icon: "film", color: Theme.Colors.iconSilver,
+                                title: item.title, detail: item.year.map(String.init), showsChevron: true)
+                }
+                .buttonStyle(.plain)
+                Button { Task { await remove(item) } } label: {
+                    Image(systemName: "minus.circle")
+                }
+                .accessibilityLabel("Remove \(item.title) from \(savedName)")
+                .disabled(working)
+                .padding(.trailing, SettingsMetrics.rowSpacing)
+            })
+        })
+        return rows
+    }
+
+    private func reload() async {
+        loading = true
+        do {
+            items = try await env.novaTracker.customListItems(list.id)
+            error = nil
+        } catch {
+            self.error = "List could not be loaded."
+        }
+        loading = false
+    }
+
+    private func rename() async {
+        working = true
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if await env.novaTracker.renameCustomList(list.id, name: cleaned) {
+            name = cleaned
+            savedName = cleaned
+            error = nil
+            await onChanged()
+        } else {
+            error = "List could not be renamed. Check the name and try again."
+        }
+        working = false
+    }
+
+    private func deleteList() async {
+        working = true
+        if await env.novaTracker.deleteCustomList(list.id) {
+            await onChanged()
+            dismiss()
+        } else {
+            error = "List could not be deleted. Try again."
+        }
+        working = false
+    }
+
+    private func remove(_ item: CatalogItem) async {
+        working = true
+        if await env.novaTracker.remove(item, fromCustomList: list.id) {
+            items.removeAll { $0.id == item.id }
+            error = nil
+            await onChanged()
+        } else {
+            error = "Title could not be removed. Try again."
+        }
+        working = false
     }
 }
 

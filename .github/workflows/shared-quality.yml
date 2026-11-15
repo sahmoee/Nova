@@ -19,3 +19,5 @@ jobs:
       - run: python3 scripts/test_release.py
       - name: Native shared logic and cache tests
         run: swift test --package-path Packages/SowensKit --skip PresentationSnapshotTests
+      - name: Nova Tracker client checks
+        run: scripts/run_tracker_client_checks.sh
