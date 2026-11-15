@@ -1911,10 +1911,12 @@ private struct LibraryQuickActionButtonStyle: ButtonStyle {
             .background {
                 if reduceTransparency {
                     shape.fill(Theme.Colors.backgroundElevated)
-                } else {
+                } else if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
                     shape
                         .fill(Theme.Colors.backgroundElevated.opacity(0.34))
                         .glassEffect(.regular.interactive(), in: shape)
+                } else {
+                    shape.fill(Theme.Colors.backgroundElevated)
                 }
             }
             .shadow(color: .black.opacity(configuration.isPressed ? 0.14 : 0.24),
