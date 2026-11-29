@@ -55,6 +55,12 @@ enum LibraryMutationPolicy {
     }
 
     static func safeMergeKey(_ item: MediaItem) -> String {
+        // Never combine a real network file with an internet/catalog source,
+        // or conflate different files or shares with the same catalog title.
+        if item.sourceType == .smb, let share = item.metadata.smbShareID,
+           let path = item.metadata.smbPath, !path.isEmpty {
+            return "smb:\(share.uuidString):" + path.split(separator: "/").joined(separator: "/")
+        }
         let key = item.contentKey
         // Keep legacy collection keys stable while refusing to merge by an
         // inferred title or series name during new imports/reconciliation.

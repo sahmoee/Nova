@@ -242,7 +242,7 @@ struct LibraryView: View {
             Task { await refreshSMBAvailability() }
         }
         .onReceive(CloudSync.shared.externalChange) { changedKeys in
-            guard changedKeys.contains("cloud.libraryFolders") else { return }
+            guard changedKeys.contains(where: { $0.hasPrefix(LibraryFolderMirror.prefix) }) else { return }
             Task { await refreshSMBAvailability() }
         }
         .onChange(of: smbShares.shares, initial: true) { _, _ in

@@ -216,6 +216,23 @@ actor ImageLoader {
         Task(priority: .utility) { await self.schedulePrefetch(urls, maxPixel: maxPixel) }
     }
 
+    /// Cache all known library artwork, not just the visible grid's upcoming
+    /// rows. Use the same thumbnail sizes and disk files read by the cards.
+    nonisolated func warmLibraryArtwork(_ items: [(URL, Int)]) {
+        Task(priority: .utility) {
+            var seen = Set<String>()
+            let unique = items.filter { seen.insert(ArtworkCachePolicy.key(url: $0.0, pixels: $0.1)).inserted }
+            for start in stride(from: 0, to: unique.count, by: 4) {
+                guard !Task.isCancelled else { return }
+                await withTaskGroup(of: Void.self) { group in
+                    for (url, pixels) in unique[start..<min(start + 4, unique.count)] {
+                        group.addTask { _ = await self.image(for: url, maxPixel: CGFloat(pixels), priority: .utility) }
+                    }
+                }
+            }
+        }
+    }
+
     private func schedulePrefetch(_ urls: [URL], maxPixel: CGFloat) {
         // Build a bounded eager array. A stateful LazyFilterSequence combined with
         // prefix could be evaluated re-entrantly by concurrent callers and crash in

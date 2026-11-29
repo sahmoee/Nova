@@ -15,6 +15,8 @@ import Combine
 struct SMBListView: View {
     @ObservedObject private var model = SMBSharesModel.shared
     @State private var showingAdd = false
+    @State private var editingShare: SMBShare?
+    @State private var serverAddress = ""
     // Share pending delete confirmation, so a stray tap can't remove it.
     @State private var pendingDelete: SMBShare?
 
@@ -63,6 +65,19 @@ struct SMBListView: View {
                 ToastCenter.shared.show("Added \(newShare.displayName)", systemImage: "externaldrive.fill.badge.plus")
             }
         }
+        .alert("Edit Server Address", isPresented: Binding(
+            get: { editingShare != nil },
+            set: { if !$0 { editingShare = nil } }
+        ), presenting: editingShare) { share in
+            TextField("Server address", text: $serverAddress)
+            Button("Save") {
+                model.changeHost(of: share, to: serverAddress)
+            }
+            .disabled(Self.validHost(serverAddress) == nil)
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Use another address for this same server. Nova keeps its saved sign-in, share, and folder.")
+        }
         // Destructive confirmation before deleting a saved share (also clears its
         // Keychain password), so a stray tap on the trash icon is recoverable.
         .alert("Delete Share?",
@@ -77,6 +92,15 @@ struct SMBListView: View {
         } message: { share in
             Text("“\(share.displayName)” and its saved password will be removed.")
         }
+    }
+
+    fileprivate static func validHost(_ raw: String) -> String? {
+        guard let parsed = SMBURLParser.parse(raw), parsed.share == nil,
+              !parsed.host.isEmpty,
+              parsed.host.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
+                  || (97...122).contains($0) || [45, 46, 58, 91, 93].contains($0) })
+        else { return nil }
+        return parsed.host
     }
 
     private func shareRow(_ share: SMBShare) -> some View {
@@ -114,6 +138,19 @@ struct SMBListView: View {
                     .padding(Theme.Spacing.sm)
                     .contentShape(Rectangle())
                     .accessibilityLabel("Run Diagnostics")
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                serverAddress = share.host
+                editingShare = share
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.appFont(22))
+                    .foregroundStyle(Theme.Colors.accent)
+                    .padding(Theme.Spacing.sm)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel("Edit Server Address")
             }
             .buttonStyle(.plain)
 
@@ -427,6 +464,14 @@ final class SMBSharesModel: ObservableObject {
                 NovaLog.network.error("Failed to save SMB password to Keychain: \(String(describing: error), privacy: .public)")
             }
         }
+        persist()
+    }
+
+    func changeHost(of share: SMBShare, to rawAddress: String) {
+        guard let host = SMBListView.validHost(rawAddress),
+              let index = shares.firstIndex(where: { $0.id == share.id && $0.host == share.host }),
+              shares[index].host != host else { return }
+        shares[index].host = host
         persist()
     }
 

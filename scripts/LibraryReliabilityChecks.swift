@@ -79,6 +79,24 @@ enum WidgetRefresher { static func reload() {} }
         check(LibraryMutationPolicy.moving([1,2], from: IndexSet([0]), to: 3) == nil, "Oversized move rejected")
         check(LibraryMutationPolicy.normalizedTag("\n   \n") == nil, "Blank newline tag rejected")
         check(LibraryMutationPolicy.normalizedTag("\n Favorite \t") == "Favorite", "Tag whitespace normalized")
+        let movieShare = UUID()
+        let onlineMovie = item("Same movie", tmdb: 81)
+        var localMovie = onlineMovie
+        localMovie.id = UUID()
+        localMovie.sourceType = .smb
+        localMovie.metadata.smbShareID = movieShare
+        localMovie.metadata.smbPath = "/Movies/Film.mp4"
+        localMovie.playbackURL = URL(string: "http://127.0.0.1:45110/Film.mp4")!
+        check(LibraryMutationPolicy.adding([localMovie], to: [onlineMovie]).count == 2,
+              "An SMB copy must not disappear into the online copy")
+        var reconnectedMovie = localMovie
+        reconnectedMovie.id = UUID()
+        reconnectedMovie.playbackURL = URL(string: "http://127.0.0.1:45111/Film.mp4")!
+        check(LibraryMutationPolicy.safeMergeKey(reconnectedMovie) == LibraryMutationPolicy.safeMergeKey(localMovie),
+              "Changing the bridge port must not duplicate an SMB file")
+        reconnectedMovie.metadata.smbPath = "/Other/Film.mp4"
+        check(LibraryMutationPolicy.safeMergeKey(reconnectedMovie) != LibraryMutationPolicy.safeMergeKey(localMovie),
+              "Different SMB paths with the same filename remain independent")
         let sid = UUID(), otherServer = UUID()
         var original = item("Film", server: sid, native: "42", addon: "jellyfin:42")
         original.isFavorite = true; original.isHidden = true; original.lastPlayedPosition = 127

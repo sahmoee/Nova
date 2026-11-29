@@ -141,6 +141,7 @@ private struct SMBFolderPickerView: View {
     @State private var path = "/"
     @State private var folders: [RemoteFileItem] = []
     @State private var loading = false
+    @State private var hasVerifiedFolder = false
     @State private var error: String?
 
     var body: some View {
@@ -157,7 +158,7 @@ private struct SMBFolderPickerView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(selectedShare == nil ? "Cancel" : "Back") {
                         if selectedShare == nil { dismiss() }
-                        else { selectedShare = nil; folders = []; path = "/" }
+                        else { selectedShare = nil; folders = []; path = "/"; hasVerifiedFolder = false }
                     }
                 }
                 if selectedShare != nil {
@@ -169,6 +170,7 @@ private struct SMBFolderPickerView: View {
                                 onPick(share.id, leaf, path == "/" ? "" : path)
                             }
                         }
+                        .disabled(loading || !hasVerifiedFolder)
                     }
                 }
             }
@@ -194,8 +196,10 @@ private struct SMBFolderPickerView: View {
                     ForEach(shares) { share in
                         Button {
                             selectedShare = share
-                            path = "/"
-                            Task { await browse(share, "/") }
+                            let initialPath = share.path ?? "/"
+                            path = initialPath
+                            hasVerifiedFolder = false
+                            Task { await browse(share, initialPath) }
                         } label: {
                             HStack {
                                 Image(systemName: "externaldrive.connected.to.line.below")
@@ -271,13 +275,14 @@ private struct SMBFolderPickerView: View {
     }
 
     private func browse(_ share: SMBShare, _ newPath: String) async {
-        loading = true; error = nil
+        loading = true; hasVerifiedFolder = false; error = nil
         defer { loading = false }
         do {
             try await env.smb.connect(to: share)
             let entries = try await env.smb.listDirectory(newPath)
             folders = entries.filter { $0.isDirectory }
             path = newPath
+            hasVerifiedFolder = true
         } catch {
             self.error = "Couldn't open this folder."
         }
