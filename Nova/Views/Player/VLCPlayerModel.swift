@@ -14,6 +14,9 @@
 
 import Foundation
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 #if canImport(VLCKitSPM)
 import VLCKitSPM
 #endif
@@ -130,6 +133,11 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
         #if canImport(VLCKitSPM)
         // Don't restart if already running (guards against duplicate start calls).
         guard !isActive else { return }
+        #if os(macOS)
+        // Starting without a mounted drawable makes libVLC open video without
+        // a rendering target; assigning it after playback starts is too late.
+        guard let drawable = mediaPlayer.drawable as? NSView, drawable.window != nil else { return }
+        #endif
         isActive = true
         // Ensure any other player is stopped — only one plays at a time.
         PlaybackCoordinator.shared.activate(self)

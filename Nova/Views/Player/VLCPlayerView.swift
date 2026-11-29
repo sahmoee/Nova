@@ -94,13 +94,21 @@ struct VLCPlayerView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+            #if os(macOS)
+            // The drawable must already be in the window before libVLC opens
+            // its video output. Keep it mounted through loading and retries.
+            videoSurface
+                .allowsHitTesting(false)
+            #endif
 
             switch model.state {
             case .loading:
                 PlayerArtworkBackdrop(item: item)
                 LoadingView(message: "Preparing \(item.displayTitle)…", systemImage: "play.fill")
             case .ready:
+                #if !os(macOS)
                 videoSurface
+                #endif
                 #if os(iOS)
                 // UIKit gesture surface, BENEATH the controls so button taps land
                 // first. Tap toggles controls; a horizontal drag scrubs the timeline
@@ -229,6 +237,14 @@ struct VLCPlayerView: View {
                     }
             }
         }
+        #if os(macOS)
+        .onContinuousHover { phase in
+            if case .active = phase, model.state == .ready { revealControls() }
+        }
+        .onChange(of: model.state) { _, state in
+            if state == .ready { revealControls() }
+        }
+        #endif
         .onAppear {
             model.configure(progressStore: progress,
                             settings: settings,
@@ -481,14 +497,29 @@ struct VLCPlayerView: View {
         #if canImport(VLCKitSPM)
         // "Fill" zooms the surface slightly to crop letterboxing; "fit" shows it whole.
         // Done at the view layer so it never touches fragile VLCKit KVC keys.
+        #if os(macOS)
+        VLCVideoSurface(player: model.mediaPlayer) {
+            guard hasStarted, resumePromptPosition == nil, model.state == .loading else { return }
+            model.start()
+        }
+        .modifier(VLCVideoSurfaceLayout(fillScreen: model.fillScreen))
+        #else
         VLCVideoSurface(player: model.mediaPlayer)
-            .scaleEffect(model.fillScreen ? 1.18 : 1.0)
-            .ignoresSafeArea()
-            .clipped()
-            .animation(.easeInOut(duration: 0.2), value: model.fillScreen)
+            .modifier(VLCVideoSurfaceLayout(fillScreen: model.fillScreen))
+        #endif
         #else
         Color.black.ignoresSafeArea()
         #endif
+    }
+
+    private struct VLCVideoSurfaceLayout: ViewModifier {
+        let fillScreen: Bool
+        func body(content: Content) -> some View {
+            content.scaleEffect(fillScreen ? 1.18 : 1.0)
+                .ignoresSafeArea()
+                .clipped()
+                .animation(.easeInOut(duration: 0.2), value: fillScreen)
+        }
     }
 
     // MARK: - Overlay
@@ -1402,17 +1433,33 @@ import AppKit
 /// Hosts the VLC media player's video output in an NSView on the native Mac app.
 struct VLCVideoSurface: NSViewRepresentable {
     let player: VLCMediaPlayer
+    let onAttached: () -> Void
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.black.cgColor
+    final class Drawable: VLCVideoView {
+        var onWindowAttachment: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            // Don't change SwiftUI state during the representable update.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil else { return }
+                self.onWindowAttachment?()
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Drawable {
+        let view = Drawable()
+        view.backColor = .black
+        view.onWindowAttachment = onAttached
         player.drawable = view
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        if player.drawable == nil { player.drawable = nsView }
+    func updateNSView(_ nsView: Drawable, context: Context) {
+        nsView.onWindowAttachment = onAttached
+        if player.drawable as? Drawable !== nsView { player.drawable = nsView }
     }
 }
 #endif
