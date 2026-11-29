@@ -2,8 +2,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared QACore — verbatim from Stocked Build 74.
 //
-// One unlock lasts ten minutes across every QA screen. The code is "6352"
-// (case-insensitive) — shared across all apps, set here as a constant.
+// One unlock lasts ten minutes across every QA screen. Password validation uses
+// the same owner-configured policy as Nova's shipping QA interface.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import SwiftUI
@@ -14,7 +14,6 @@ final class QAAccessGate {
     static let shared = QAAccessGate()
 
     static let window: TimeInterval = 10 * 60
-    private static let code = "6352"
 
     private static let unlockedAtKey   = "qa.access.unlockedAt"
     private static let everUnlockedKey = "qa.access.everUnlocked"
@@ -53,8 +52,7 @@ final class QAAccessGate {
 
     @discardableResult
     func unlock(with entry: String) -> Bool {
-        guard entry.trimmingCharacters(in: .whitespacesAndNewlines)
-                   .lowercased() == Self.code.lowercased() else { return false }
+        guard UnifiedQAPasscode.accepts(entry) else { return false }
         stampUnlocked()
         return true
     }

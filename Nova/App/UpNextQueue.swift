@@ -61,9 +61,11 @@ struct NovaUpNextQueueView: View {
     var onPlay: ((MediaItem) -> Void)?
 
     var body: some View {
-        NavigationStack {
+        let entries = library.queuedEntries
+        let rowIDs = entries.map(\.id)
+        return NavigationStack {
             Group {
-                if library.queuedEntries.isEmpty {
+                if entries.isEmpty {
                     ContentUnavailableView(
                         "Up Next is Empty",
                         systemImage: "list.bullet.rectangle",
@@ -71,7 +73,7 @@ struct NovaUpNextQueueView: View {
                     )
                 } else {
                     List {
-                        ForEach(library.queuedEntries) { item in
+                        ForEach(entries) { item in
                             QueueRow(item: item, onPlay: { open(item) })
                                 .contextMenu {
                                     Button { library.moveToFrontOfQueue(item) } label: {
@@ -83,12 +85,9 @@ struct NovaUpNextQueueView: View {
                                 }
                         }
                         .onDelete { offsets in
-                            let entries = library.queuedEntries
-                            for index in offsets where entries.indices.contains(index) {
-                                library.removeFromQueue(entries[index])
-                            }
+                            library.removeFromQueue(ids: Set(offsets.compactMap { rowIDs.indices.contains($0) ? rowIDs[$0] : nil }))
                         }
-                        .onMove { library.moveInQueue(from: $0, to: $1) }
+                        .onMove { library.moveQueueRows(rowIDs, from: $0, to: $1) }
                     }
                     #if os(iOS)
                     .environment(\.editMode, .constant(.active))
@@ -103,7 +102,7 @@ struct NovaUpNextQueueView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
-                if !library.queuedEntries.isEmpty {
+                if !entries.isEmpty {
                     ToolbarItem(placement: .primaryAction) {
                         Button("Clear", role: .destructive) { confirmClear = true }
                     }

@@ -1,6 +1,15 @@
 import Foundation
 import Combine
 
+struct ViewingProfile {
+    var name: String
+    var preferredTags: [String]
+}
+struct AppleTVExperiencePreferences {
+    var autoAdvanceHero = true
+    var reduceArtworkMotion = false
+}
+
 // Isolated adapters for app-only services. The production LibraryStore, models,
 // mutation policy and file policy are compiled unchanged by the runner.
 enum PrefKey { static let cloudLibrary = "fixture.library", cloudLibraryRevision = "fixture.revision", cloudCollections = "fixture.collections", libraryQueue = "fixture.queue" }
@@ -110,6 +119,91 @@ enum WidgetRefresher { static func reload() {} }
         var show = a; show.contentID?.type = .series
         check(LibraryMutationPolicy.duplicateKey(a) != LibraryMutationPolicy.duplicateKey(show), "Movie and TV numeric IDs never collide")
         check(LibraryMutationPolicy.duplicateKey(item("")) != LibraryMutationPolicy.duplicateKey(item("")), "Blank titles are not duplicate evidence")
+        let guessedA = MediaItem(title: "Same Name", sourceType: .directURL, playbackURL: URL(string: "https://fixture.invalid/a")!, episode: EpisodeRef(season: 1, number: 1), seriesTitle: "Same Name")
+        let guessedB = MediaItem(title: "Same Name", sourceType: .directURL, playbackURL: URL(string: "https://fixture.invalid/b")!, episode: EpisodeRef(season: 1, number: 1), seriesTitle: "Same Name")
+        check(LibraryMutationPolicy.safeMergeKey(guessedA) != LibraryMutationPolicy.safeMergeKey(guessedB), "Series-title fallback never authorizes a new merge")
+        let authorityStore = LibraryStore(directory: root.appendingPathComponent("authority"),
+                                          defaults: UserDefaults(suiteName: suite + ".authority")!)
+        var preferred = item("My corrected title", tmdb: 721)
+        preferred.isFavorite = true
+        preferred.tags = ["Personal"]
+        preferred.lastPlayedPosition = 84
+        preferred.subtitleOffset = 2
+        preferred.metadata.filename = "my-file.mkv"
+        let savedURL = preferred.playbackURL
+        authorityStore.add(preferred)
+        var imported = item("Catalog title", tmdb: 721)
+        imported.metadata.filename = "external-file.mkv"
+        authorityStore.add(imported)
+        let preserved = authorityStore.item(id: preferred.id)!
+        check(preserved.title == preferred.title && preserved.playbackURL == savedURL &&
+              preserved.metadata.filename == "my-file.mkv", "Actual import preserves selected title, source and metadata")
+        check(preserved.isFavorite && preserved.tags == ["Personal"] &&
+              preserved.lastPlayedPosition == 84 && preserved.subtitleOffset == 2,
+              "Actual import preserves organization, progress and subtitle setting")
+        check(preserved.alternateSources.contains { $0.playbackURL == imported.playbackURL },
+              "Actual import retains newly discovered playable copy")
+        let seriesOne = MediaItem(title: "Same title", sourceType: .directURL,
+                                  playbackURL: URL(string: "https://fixture.invalid/series1")!,
+                                  contentID: ContentID(tmdb: 111, type: .series),
+                                  episode: EpisodeRef(season: 1, number: 1), seriesTitle: "Same title")
+        let seriesTwo = MediaItem(title: "Same title", sourceType: .directURL,
+                                  playbackURL: URL(string: "https://fixture.invalid/series2")!,
+                                  contentID: ContentID(tmdb: 222, type: .series),
+                                  episode: EpisodeRef(season: 1, number: 1), seriesTitle: "Same title")
+        let unknownOne = guessedA
+        let unknownTwo = guessedB
+        check(authorityStore.collapseToShow([seriesOne, seriesTwo, unknownOne, unknownTwo]).count == 4,
+              "Visible series grouping keeps different stable IDs and unknown same-title series separate")
+        var secondEpisode = seriesOne
+        secondEpisode.id = UUID()
+        secondEpisode.episode = EpisodeRef(season: 1, number: 2)
+        check(authorityStore.collapseToShow([seriesOne, secondEpisode]).count == 1,
+              "Visible series grouping combines episodes with the same typed stable ID")
+        authorityStore.add(contentsOf: [seriesOne, seriesTwo])
+        let profile = ViewingProfile(name: "Fixture", preferredTags: [])
+        let homeRails = PersonalizedHomeEngine.rails(library: authorityStore, profile: profile)
+        let topPicks = homeRails.first { $0.kind == .topPicks }?.items ?? []
+        check(topPicks.contains { $0.id == seriesOne.id } && topPicks.contains { $0.id == seriesTwo.id },
+              "Actual Home rail retains different same-name series IDs")
+        let distinctHome = PersonalizedHomeEngine.distinctRails(library: authorityStore, profile: profile)
+        check(distinctHome.flatMap(\.items).contains { $0.id == seriesOne.id } &&
+              distinctHome.flatMap(\.items).contains { $0.id == seriesTwo.id },
+              "Actual cross-rail Home dedup retains both different series")
+        check(seriesOne.tvLibraryDisplayID != seriesTwo.tvLibraryDisplayID &&
+              seriesOne.tvLibraryDisplayID == secondEpisode.tvLibraryDisplayID,
+              "Actual tvOS Library ForEach identity distinguishes different series and groups one show's episodes")
+        let profileA = AppleTVExperiencePreferences()
+        let profileB = AppleTVExperiencePreferences(autoAdvanceHero: true, reduceArtworkMotion: true)
+        check(HomeArtworkMotionPolicy.rotates(system: false, preferences: profileA) &&
+              !HomeArtworkMotionPolicy.reduced(system: false, preferences: profileA),
+              "Profile A enables hero rotation and artwork animation")
+        check(!HomeArtworkMotionPolicy.rotates(system: false, preferences: profileB) &&
+              HomeArtworkMotionPolicy.reduced(system: false, preferences: profileB),
+              "Profile B reduce-artwork-motion disables both rotation and hero animation")
+        check(!HomeArtworkMotionPolicy.rotates(system: true, preferences: profileA) &&
+              HomeArtworkMotionPolicy.reduced(system: true, preferences: profileA),
+              "System Reduce Motion overrides a profile that allows motion")
+        check(!HomeArtworkMotionPolicy.rotates(system: false,
+                                               preferences: .init(autoAdvanceHero: false)),
+              "Existing auto-advance preference independently stops rotation")
+        let placeholder = MediaItem(title: "Cloud only", sourceType: .addon,
+                                    playbackURL: URL(string: "nova://catalog/item")!,
+                                    contentID: ContentID(tmdb: 721, type: .movie))
+        check(TrackerSourceAvailability.labels(for: placeholder.asCatalogItem(), items: [placeholder],
+                                               smbShareIDs: [], serverIDs: []).isEmpty,
+              "Cloud addon placeholder is not known available")
+        check(TrackerSourceAvailability.labels(for: preferred.asCatalogItem(), items: [preferred],
+                                               smbShareIDs: [], serverIDs: []) == ["Direct URL"],
+              "Saved direct source is known without probing connectivity")
+        let configuredServer = UUID()
+        let serverReference = item("Server", server: configuredServer, native: "55", tmdb: 55)
+        check(TrackerSourceAvailability.labels(for: serverReference.asCatalogItem(), items: [serverReference],
+                                               smbShareIDs: [], serverIDs: []).isEmpty,
+              "Unconfigured server is not known available")
+        check(TrackerSourceAvailability.labels(for: serverReference.asCatalogItem(), items: [serverReference],
+                                               smbShareIDs: [], serverIDs: [configuredServer]) == ["Jellyfin"],
+              "Saved configured server reference counts with connectivity unverified")
 
         CloudSync.shared.values = [:]
         let directory = root.appendingPathComponent("store")
@@ -166,6 +260,7 @@ enum WidgetRefresher { static func reload() {} }
         duplicateStore.add(contentsOf: [a,twin])
         twin.contentID = a.contentID
         duplicateStore.update(twin)
+        check(!duplicateStore.duplicateGroups().isEmpty, "Stable-ID duplicates are offered for review")
         let group = duplicateStore.duplicateGroups()[0]
         check(group.id == duplicateStore.duplicateGroups()[0].id, "Duplicate group identity stays stable across queries")
         duplicateStore.toggleFavorite(a)
@@ -185,24 +280,23 @@ enum WidgetRefresher { static func reload() {} }
         let failingDefaults = UserDefaults(suiteName: suite + ".failure")!
         defer { failingDefaults.removePersistentDomain(forName: suite + ".failure") }
         let failing = LibraryStore(directory: failingDir, defaults: failingDefaults)
-        let plain = item("Same", addon: "first")
-        var enriched = item("Same", addon: "second")
+        let plain = item("Same", tmdb: 101)
+        var enriched = item("Same", tmdb: 102)
         enriched.posterURL = URL(string: "https://fixture.invalid/enriched")
         failing.add(contentsOf: [plain,enriched])
+        check(failing.duplicateGroups().isEmpty, "Matching titles alone do not authorize a source merge")
+        enriched.contentID = plain.contentID
+        failing.update(enriched)
         let failureCollection = failing.createCollection(name: "Keep")!
         failing.addToCollection(failureCollection.id, item: plain)
         failing.addToQueue(plain)
+        check(!failing.duplicateGroups().isEmpty, "Stable-ID duplicate fixture exists")
         let failingGroup = failing.duplicateGroups()[0]
         let originalRows = failing.items, originalQueue = failing.queueIDs, originalCollections = failing.collections
         let failingCollectionsURL = failingDir.appendingPathComponent("collections.json")
         let originalCollectionData = try Data(contentsOf: failingCollectionsURL)
-        try FileManager.default.removeItem(at: failingCollectionsURL)
-        try FileManager.default.createDirectory(at: failingCollectionsURL, withIntermediateDirectories: false)
-        failing.mergeDuplicates(failingGroup)
-        check(failing.items == originalRows && failing.queueIDs == originalQueue, "Collection write failure prevents duplicate deletion and queue remap")
-        check(failing.collections == originalCollections && failing.lastPersistenceError != nil, "Failed collection bridge preserves published memberships")
-        try FileManager.default.removeItem(at: failingCollectionsURL)
-        try originalCollectionData.write(to: failingCollectionsURL)
+        // Stable-ID duplicates share a collection key, so merging does not
+        // rewrite collections. Exercise the library write rollback below.
         let failingLibraryURL = failingDir.appendingPathComponent("library.json")
         try FileManager.default.removeItem(at: failingLibraryURL)
         try FileManager.default.createDirectory(at: failingLibraryURL, withIntermediateDirectories: false)
@@ -303,6 +397,112 @@ enum WidgetRefresher { static func reload() {} }
         legacyDecoder.dateDecodingStrategy = .iso8601
         let legacyItems = try legacyDecoder.decode([MediaItem].self, from: legacyData)
         check(legacyItems.first?.lastPlayedPosition == 900, "Legacy metadata writes preserve the legacy checkpoint")
+        CloudSync.shared.values = [:]
+        // Two snapshots: B is the newest overall writer, not the newest writer of A.
+        let aResume = item("Resume A", tmdb: 601)
+        let bResume = item("Resume B", tmdb: 602)
+        func playback(_ item: MediaItem, _ position: Double, _ stamp: Double?) -> MediaItem {
+            var result = item
+            result.duration = 1200
+            result.lastPlayedPosition = position
+            result.lastPlayedDate = stamp.map { Date(timeIntervalSince1970: $0) }
+            return result
+        }
+        let syncDir = root.appendingPathComponent("snapshot-playback")
+        let syncDefaults = UserDefaults(suiteName: suite + ".snapshot-playback")!
+        let clock = 1_750_000_000.0
+        let aLatest = playback(aResume, 300, clock + 5)
+        let aOld = playback(aResume, 30, clock + 1)
+        let bOld = playback(bResume, 90, clock + 2)
+        let bLatest = playback(bResume, 600, clock + 8)
+        CloudSync.shared.values[PrefKey.cloudLibrary] = try cloudEncoder.encode([aLatest, bOld])
+        CloudSync.shared.values[PrefKey.cloudLibraryRevision] = clock + 6
+        let syncStore = LibraryStore(directory: syncDir, defaults: syncDefaults)
+        CloudSync.shared.values[PrefKey.cloudLibrary] = try cloudEncoder.encode([aOld, bLatest])
+        CloudSync.shared.values[PrefKey.cloudLibraryRevision] = clock + 9
+        CloudSync.shared.externalChange.send([PrefKey.cloudLibrary])
+        try await Task.sleep(for: .milliseconds(50))
+        check(syncStore.item(id: aResume.id)?.lastPlayedPosition == 300, "An unrelated newer snapshot cannot roll A back from 300 to 30")
+        check(syncStore.item(id: bResume.id)?.lastPlayedPosition == 600, "The newer checkpoint for B still arrives")
+        CloudSync.shared.values = [:]
+        let syncReopened = LibraryStore(directory: syncDir, defaults: syncDefaults)
+        check(syncReopened.item(id: aResume.id)?.lastPlayedPosition == 300, "The merged checkpoint is durable")
+        let backward = playback(bResume, 200, clock + 12)
+        CloudSync.shared.values[PrefKey.cloudLibrary] = try cloudEncoder.encode([aOld, backward])
+        CloudSync.shared.values[PrefKey.cloudLibraryRevision] = clock + 13
+        CloudSync.shared.externalChange.send([PrefKey.cloudLibrary])
+        try await Task.sleep(for: .milliseconds(50))
+        check(syncReopened.item(id: bResume.id)?.lastPlayedPosition == 200, "A newer backward seek is not replaced by a higher position")
+        syncReopened.clearProgress(for: bResume.id)
+        let reset = syncReopened.item(id: bResume.id)!
+        check(reset.lastPlayedDate == nil && reset.playbackFreshness > backward.playbackFreshness,
+              "Explicit reset persists a revision without creating a history date")
+        let snapshotAfterReset = Date().timeIntervalSince1970 + 1
+        CloudSync.shared.values[PrefKey.cloudLibrary] = try cloudEncoder.encode([aOld, bLatest])
+        CloudSync.shared.values[PrefKey.cloudLibraryRevision] = snapshotAfterReset
+        CloudSync.shared.externalChange.send([PrefKey.cloudLibrary])
+        try await Task.sleep(for: .milliseconds(50))
+        check(syncReopened.item(id: bResume.id)?.lastPlayedPosition == 0, "An unrelated newer snapshot does not resurrect cleared progress")
+
+        // Make a local checkpoint before the delayed remote notification arrives.
+        let outboundDir = root.appendingPathComponent("snapshot-outbound")
+        let outboundDefaults = UserDefaults(suiteName: suite + ".snapshot-outbound")!
+        CloudSync.shared.values[PrefKey.cloudLibrary] = try cloudEncoder.encode([aOld, bOld])
+        CloudSync.shared.values[PrefKey.cloudLibraryRevision] = clock + 4
+        let outbound = LibraryStore(directory: outboundDir, defaults: outboundDefaults)
+        CloudSync.shared.values[PrefKey.cloudLibrary] = try cloudEncoder.encode([aOld, bLatest])
+        CloudSync.shared.values[PrefKey.cloudLibraryRevision] = clock + 9
+        outbound.updateProgress(playback(aResume, 300, Date().timeIntervalSince1970), immediate: true)
+        check(outbound.item(id: bResume.id)?.lastPlayedPosition == 600, "An outbound update also adopts a newer remote checkpoint")
+        let outboundMirror = try legacyDecoder.decode([MediaItem].self,
+                                                       from: CloudSync.shared.data(forKey: PrefKey.cloudLibrary)!)
+        check(outboundMirror.first(where: { $0.id == aResume.id })?.lastPlayedPosition == 300
+              && outboundMirror.first(where: { $0.id == bResume.id })?.lastPlayedPosition == 600,
+              "The combined outbound snapshot preserves both devices’ title updates")
+        CloudSync.shared.values = [:]
+        let outboundReopened = LibraryStore(directory: outboundDir, defaults: outboundDefaults)
+        check(outboundReopened.item(id: bResume.id)?.lastPlayedPosition == 600, "Outbound reconciliation survives reopen")
+
+        let queueDir = root.appendingPathComponent("queue-edits")
+        let queueDefaults = UserDefaults(suiteName: suite + ".queue-edits")!
+        let queue = LibraryStore(directory: queueDir, defaults: queueDefaults)
+        let series = ContentID(tmdb: 603, type: .series)
+        var episodeOne = item("Episode one")
+        episodeOne.contentID = series
+        episodeOne.episode = EpisodeRef(season: 1, number: 1)
+        var episodeTwo = item("Episode two")
+        episodeTwo.contentID = series
+        episodeTwo.episode = EpisodeRef(season: 1, number: 2)
+        let unresolvedID = UUID()
+        queue.add(contentsOf: [episodeOne, episodeTwo, aLatest])
+        queueDefaults.set(try Coders.encoder.encode([episodeOne.id, unresolvedID, episodeTwo.id, aLatest.id]), forKey: PrefKey.libraryQueue)
+        queue.loadQueue()
+        let rowIDs = queue.queuedEntries.map(\.id)
+        check(queue.queuedItems.count == 2 && rowIDs.count == 3, "Management shows both episodes, Home can still collapse the show")
+        queue.moveQueueRows(rowIDs, from: IndexSet(integer: 2), to: 0)
+        check(queue.queueIDs == [aLatest.id, unresolvedID, episodeOne.id, episodeTwo.id],
+              "Moving a displayed title uses its ID and preserves the unresolved slot")
+        queue.moveQueueRows(rowIDs, from: IndexSet(integer: 0), to: 3)
+        check(queue.queueIDs == [aLatest.id, unresolvedID, episodeOne.id, episodeTwo.id], "Stale gestures cannot move a different title")
+        let editedRows = queue.queuedEntries.map(\.id)
+        queue.removeFromQueue(ids: [editedRows[0], editedRows[2]])
+        check(queue.queueIDs == [unresolvedID, episodeOne.id], "Multiple non-adjacent removals use the same rendered list")
+        check(queue.item(id: aLatest.id)?.lastPlayedPosition == 300, "Queue editing does not erase playback")
+        queue.addToQueue(aLatest)
+        queue.dismissFromHomeUpNext(aLatest)
+        let hiddenReopened = LibraryStore(directory: queueDir, defaults: queueDefaults)
+        check(!hiddenReopened.isQueued(aLatest) && hiddenReopened.item(id: aLatest.id)?.lastPlayedPosition == 300,
+              "Removing from Home keeps the durable resume point")
+        check(!PersonalizedHomeEngine.upNext(library: hiddenReopened).contains { $0.id == aLatest.id },
+              "Home dismissal suppresses the combined card across relaunch")
+        hiddenReopened.addToQueue(aLatest)
+        check(PersonalizedHomeEngine.upNext(library: hiddenReopened).contains { $0.id == aLatest.id },
+              "Explicit requeue reveals the card without erasing its resume point")
+        hiddenReopened.dismissFromHomeUpNext(aLatest)
+        hiddenReopened.updateProgress(playback(aLatest, 310, Date().timeIntervalSince1970 + 1),
+                                      immediate: true, publishToCloud: false)
+        check(PersonalizedHomeEngine.upNext(library: hiddenReopened).contains { $0.id == aLatest.id },
+              "A later checkpoint brings a dismissed card back")
         CloudSync.shared.values = [:]
         let catalogA = item("Cloud A", tmdb: 501)
         let catalogB = item("Cloud B", tmdb: 502)

@@ -11,6 +11,7 @@ import SwiftUI
 struct WhatsNewView: View {
     let note: ReleaseNote
     var onDismiss: () -> Void
+    @Environment(\.dismiss) private var dismiss
 
     /// Marketing version from the bundle (CFBundleShortVersionString).
     private var appVersion: String {
@@ -61,6 +62,7 @@ struct WhatsNewView: View {
 
                 FocusableButton(title: "Continue", systemImage: "checkmark", prominent: true) {
                     onDismiss()
+                    dismiss()
                 }
                 .frame(maxWidth: Theme.isCompact ? .infinity : 360)
                 .padding(.top, Theme.Spacing.md)

@@ -277,11 +277,17 @@ struct AccountsView: View {
 private struct NovaTrackerDashboardView: View {
     @EnvironmentObject private var env: AppEnvironment
     @State private var stats: NovaTrackerStats?
+    @State private var syncHealth: NovaTrackerSyncHealth?
     @State private var activity: [NovaTrackerActivity] = []
     @State private var lists: [NovaTrackerList] = []
     @State private var newListName = ""
     @State private var loading = true
     @State private var listsUnavailable = false
+    @State private var choosingTrackerBackup = false
+    @State private var pendingTrackerRestore: Data?
+    @State private var pendingTrackerSummary = ""
+    @State private var confirmingTrackerRestore = false
+    @State private var restoringTrackerBackup = false
     #if os(iOS)
     @State private var exportDocument: NovaTrackerBackupDocument?
     @State private var exporting = false
@@ -293,12 +299,39 @@ private struct NovaTrackerDashboardView: View {
     var body: some View {
         SettingsScreen(title: "Nova Tracker") {
             SettingsGroup(header: "Overview", footer: "Synced privately across your Nova devices.", rows: [AnyView(overview)])
+            SettingsGroup(header: "Sync", footer: "Pending edits stay on this device until Tracker acknowledges them.", rows: [AnyView(syncStatus), AnyView(syncRetry)])
+            SettingsGroup(header: "Tracker Tools", footer: "History is paged; Nova never treats the first page as your complete watch record.", rows: [
+                AnyView(NavigationLink { NovaTrackerNextUpView() } label: {
+                    SettingsRow(icon: "play.square.stack", color: Theme.Colors.iconRed,
+                                title: "Next Up", detail: "One aired episode per series", showsChevron: true)
+                }.buttonStyle(.plain)),
+                AnyView(NavigationLink { NovaTrackerAvailabilityView() } label: {
+                    SettingsRow(icon: "checkmark.tv", color: Theme.Colors.iconSilver,
+                                title: "Watchlist Sources", detail: "Filter by known local availability", showsChevron: true)
+                }.buttonStyle(.plain)),
+                AnyView(NavigationLink { NovaTrackerRatingsView() } label: {
+                    SettingsRow(icon: "star.square", color: Theme.Colors.iconRed,
+                                title: "Rating Distribution", detail: "Current ratings and dated changes", showsChevron: true)
+                }.buttonStyle(.plain)),
+                AnyView(NavigationLink { NovaTrackerHistoryView() } label: {
+                    SettingsRow(icon: "clock.arrow.circlepath", color: Theme.Colors.iconRed,
+                                title: "Rewatch Timeline", detail: "Review and correct individual plays", showsChevron: true)
+                }.buttonStyle(.plain)),
+                AnyView(NavigationLink { NovaTrackerContinueView() } label: {
+                    SettingsRow(icon: "play.rectangle.on.rectangle", color: Theme.Colors.iconRed,
+                                title: "Continue Watching", detail: "Remote progress with source disclosure", showsChevron: true)
+                }.buttonStyle(.plain))
+            ])
             SettingsGroup(header: "Custom Lists", footer: "Make focused queues without changing watch status.", rows: listRows)
             SettingsGroup(header: "Recent Activity", footer: "The latest status, rating and playback changes.", rows: activityRows)
             #if os(iOS)
             SettingsGroup(header: "Import", footer: "One-way, local migration. Nova does not connect to Trakt or retain Trakt credentials.", rows: [AnyView(traktArchiveButton)])
             #endif
-            SettingsGroup(header: "Portable Backup", footer: "Export a private JSON copy you control.", rows: [AnyView(backupButton)])
+            #if os(iOS)
+            SettingsGroup(header: "Portable Backup", footer: "Import merges a validated backup; it never replaces your Tracker data.", rows: [AnyView(backupButton), AnyView(restoreButton)])
+            #else
+            SettingsGroup(header: "Portable Backup", footer: "Export and merge backups on iPhone or iPad.", rows: [AnyView(backupButton)])
+            #endif
         }
         .task { await reload() }
         #if os(iOS)
@@ -316,6 +349,31 @@ private struct NovaTrackerDashboardView: View {
                       allowedContentTypes: [.zip], allowsMultipleSelection: false) { result in
             guard case .success(let urls) = result, let url = urls.first else { return }
             Task { await prepareTraktArchive(url) }
+        }
+        .fileImporter(isPresented: $choosingTrackerBackup,
+                      allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            guard let bytes = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  bytes > 0, bytes <= 24 * 1024 * 1024,
+                  let data = try? Data(contentsOf: url), data.count == bytes else {
+                ToastCenter.shared.show("Choose a Nova Tracker backup under 24 MB", systemImage: "exclamationmark.triangle")
+                return
+            }
+            guard let summary = NovaTrackerBackupPreview.summary(data) else {
+                ToastCenter.shared.show("Invalid or unsupported Tracker backup; nothing was sent", systemImage: "exclamationmark.triangle")
+                return
+            }
+            pendingTrackerRestore = data
+            pendingTrackerSummary = summary
+            confirmingTrackerRestore = true
+        }
+        .alert("Merge Tracker backup?", isPresented: $confirmingTrackerRestore) {
+            Button("Merge Backup") { Task { await restoreTrackerBackup() } }
+            Button("Cancel", role: .cancel) { pendingTrackerRestore = nil }
+        } message: {
+            Text("\(pendingTrackerSummary) Nova validates every section before one atomic merge. Newer Tracker values are preserved.")
         }
         .sheet(item: $traktPreview) { preview in
             TraktArchivePreviewView(preview: preview,
@@ -346,6 +404,24 @@ private struct NovaTrackerDashboardView: View {
             }
         }
         .padding(.horizontal, SettingsMetrics.rowSpacing)
+    }
+
+    private var syncStatus: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(syncHealth?.lastSuccess.map { "Last complete sync: \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "No complete sync recorded")
+            Text("Pending edits: \(syncHealth?.pending ?? 0)")
+            if let issue = syncHealth?.issue { Text(issue).foregroundStyle(Theme.Colors.textSecondary) }
+        }
+        .padding(.horizontal, SettingsMetrics.rowSpacing)
+        .padding(.vertical, 8)
+    }
+
+    private var syncRetry: some View {
+        Button { Task { await env.novaTracker.sync(); await reload() } } label: {
+            SettingsRow(icon: "arrow.clockwise", color: Theme.Colors.iconRed,
+                        title: "Retry Tracker Sync", detail: "Send pending edits and load changes", showsChevron: false)
+        }
+        .buttonStyle(.plain)
     }
 
     private func trackerMetric(_ title: String, _ value: Int) -> some View {
@@ -412,6 +488,34 @@ private struct NovaTrackerDashboardView: View {
         .buttonStyle(.plain)
     }
 
+    private var restoreButton: some View {
+        Button { choosingTrackerBackup = true } label: {
+            SettingsRow(icon: "square.and.arrow.down", color: Theme.Colors.iconRed,
+                        title: restoringTrackerBackup ? "Merging Backup…" : "Merge Tracker Backup",
+                        detail: "Validate first; newer values stay", showsChevron: false)
+        }
+        .buttonStyle(.plain)
+        .disabled(restoringTrackerBackup)
+    }
+
+    private func restoreTrackerBackup() async {
+        guard let data = pendingTrackerRestore, !restoringTrackerBackup else { return }
+        restoringTrackerBackup = true
+        let result = await env.novaTracker.restorePortableBackup(data)
+        restoringTrackerBackup = false
+        pendingTrackerRestore = nil
+        switch result {
+        case .applied:
+            await env.novaTracker.sync()
+            await reload()
+            ToastCenter.shared.show("Tracker backup merged", systemImage: "checkmark.circle.fill")
+        case .rejected:
+            ToastCenter.shared.show("Backup was rejected before changes", systemImage: "exclamationmark.triangle")
+        case .uncertain:
+            ToastCenter.shared.show("Restore outcome uncertain. Retry is safe.", systemImage: "questionmark.circle")
+        }
+    }
+
     #if os(iOS)
     private var traktArchiveButton: some View {
         Button {
@@ -459,6 +563,7 @@ private struct NovaTrackerDashboardView: View {
 
     private func reload() async {
         loading = true
+        syncHealth = await env.novaTracker.syncHealth()
         async let loadedStats = env.novaTracker.trackerStats()
         async let loadedActivity = env.novaTracker.recentActivity()
         async let loadedLists: Void = reloadLists()
@@ -492,6 +597,304 @@ private struct NovaTrackerDashboardView: View {
     }
 }
 
+private struct NovaTrackerRatingsView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @State private var ratings: [(value: Int, updatedAt: Date)] = []
+    @State private var loading = true
+    @State private var failed = false
+
+    var body: some View {
+        List {
+            Section("Current ratings") {
+                if loading { ProgressView("Loading ratings…") }
+                if failed { Text("Ratings unavailable. Try again later.") }
+                ForEach((1...10).reversed(), id: \.self) { value in
+                    LabeledContent("\(value)/10", value: "\(ratings.filter { $0.value == value }.count)")
+                }
+            }
+            Section("Dated changes") {
+                LabeledContent("Updated this month", value: "\(countForMonth(0))")
+                LabeledContent("Updated last month", value: "\(countForMonth(-1))")
+                Text("Counts use each current rating's last update date, not a full rating-change diary. Cleared ratings are excluded. Scope: portable Tracker backup; \(TimeZone.current.identifier) time zone.")
+                    .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+            }
+        }
+        .navigationTitle("Ratings")
+        .task { await load() }
+    }
+
+    private func countForMonth(_ offset: Int) -> Int {
+        let calendar = Calendar.current
+        guard let month = calendar.date(byAdding: .month, value: offset, to: Date()),
+              let range = calendar.dateInterval(of: .month, for: month) else { return 0 }
+        return ratings.filter { range.contains($0.updatedAt) }.count
+    }
+
+    private func load() async {
+        guard let data = await env.novaTracker.portableBackup(),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let rows = root["ratings"] as? [[String: Any]] else {
+            failed = true; loading = false; return
+        }
+        ratings = rows.compactMap { row in
+            guard let value = row["rating"] as? Int, (1...10).contains(value),
+                  let stamp = row["updated_at"] as? Double else { return nil }
+            return (value, Date(timeIntervalSince1970: stamp / 1000))
+        }
+        loading = false
+    }
+}
+
+private struct NovaTrackerAvailabilityView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var smbShares = SMBSharesModel.shared
+    @State private var titles: [CatalogItem] = []
+    @State private var onlyKnown = false
+    @State private var loading = true
+
+    private func localSources(_ title: CatalogItem) -> [String] {
+        TrackerSourceAvailability.labels(for: title, items: env.library.items,
+                                         smbShareIDs: Set(smbShares.shares.map(\.id)),
+                                         serverIDs: Set(env.mediaServers.connections.map(\.id)))
+    }
+
+    var body: some View {
+        List {
+            Section("Configured sources") {
+                Toggle("Show only titles found in my library", isOn: $onlyKnown)
+                Text("This checks saved library sources only. Unknown means Nova has not verified availability; no source is probed here.")
+                    .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+            }
+            Section("Watchlist") {
+                if loading { ProgressView("Loading watchlist…") }
+                ForEach(titles.filter { !onlyKnown || !localSources($0).isEmpty }) { title in
+                    NavigationLink { ContentDetailView(item: title) } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(title.title)
+                            Text(localSources(title).isEmpty ? "Availability unknown" : "Saved source: " + localSources(title).joined(separator: ", ") + " · connection unverified")
+                                .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+                        }
+                    }
+                }
+                if !loading && titles.isEmpty { Text("No watchlist titles loaded") }
+            }
+        }
+        .navigationTitle("Watchlist Sources")
+        .task {
+            titles = (try? await env.novaTracker.watchlist()) ?? []
+            loading = false
+        }
+    }
+}
+
+private struct NovaTrackerNextUpView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @State private var queue: [(series: CatalogItem, episode: EpisodeInfo)] = []
+    @State private var loading = true
+
+    var body: some View {
+        List {
+            Section("Next Up") {
+                Text("One known aired episode per series, based on this device's episode progress. Opening a title never starts playback.")
+                    .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+                if loading { ProgressView("Finding next episodes…") }
+                ForEach(queue, id: \.series.contentID.stableKey) { row in
+                    NavigationLink { ContentDetailView(item: row.series) } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.series.title)
+                            Text("\(row.episode.label) · \(EpisodeSpoilerPolicy.displayTitle(row.episode, in: row.series, library: env.library))")
+                                .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+                        }
+                    }
+                }
+                if !loading && queue.isEmpty { Text("No eligible next episodes found") }
+            }
+        }
+        .navigationTitle("Next Up")
+        .task { await load() }
+    }
+
+    private func load() async {
+        var seen = Set<String>()
+        var result: [(series: CatalogItem, episode: EpisodeInfo)] = []
+        for local in env.library.items where local.isSeries {
+            let series = local.asCatalogItem()
+            guard !series.contentID.stableKey.hasPrefix("unknown:"),
+                  seen.insert(series.contentID.stableKey).inserted,
+                  let latest = env.library.latestPlayedEpisode(imdb: series.contentID.imdb, tmdb: series.contentID.tmdb),
+                  let hydrated = try? await env.tmdb.hydrateSeries(series) else { continue }
+            let candidate: EpisodeInfo?
+            if env.library.isEpisodeInProgress(imdb: series.contentID.imdb, tmdb: series.contentID.tmdb,
+                                               season: latest.season, number: latest.number) {
+                candidate = hydrated.allEpisodes.first { $0.season == latest.season && $0.number == latest.number }
+            } else if env.library.isEpisodeWatched(imdb: series.contentID.imdb, tmdb: series.contentID.tmdb,
+                                                    season: latest.season, number: latest.number) {
+                candidate = env.catalog.nextEpisode(after: latest, in: hydrated)
+            } else { candidate = nil }
+            if let candidate, candidate.season > 0,
+               let airDate = candidate.airDate, airDate <= Date() {
+                result.append((hydrated, candidate))
+            }
+        }
+        queue = result.sorted { $0.series.title.localizedStandardCompare($1.series.title) == .orderedAscending }
+        loading = false
+    }
+}
+
+private struct NovaTrackerHistoryView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @State private var plays: [NovaTrackerHistoryItem] = []
+    @State private var cursor: String?
+    @State private var complete = false
+    @State private var loading = true
+    @State private var selected: NovaTrackerHistoryItem?
+    @State private var period = 0
+
+    var body: some View {
+        List {
+            Section("Period statistics") {
+                Picker("Period", selection: $period) {
+                    Text("Week").tag(0); Text("Month").tag(1); Text("Year").tag(2)
+                }
+                LabeledContent("Plays", value: "\(periodPlays.count)")
+                LabeledContent("Hours watched", value: String(format: "%.1f", periodPlays.compactMap(\.duration).reduce(0, +) / 3600))
+                Text("\(complete ? "All Tracker plays loaded" : "Loaded pages only") · \(TimeZone.current.identifier) time zone. Durations exclude plays without a known duration.")
+                    .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+            }
+            Section("Watch history") {
+                Text(complete ? "All available Tracker history is loaded." : "More history is available. Load it before using totals as complete.")
+                    .foregroundStyle(Theme.Colors.textSecondary)
+                ForEach(plays) { play in
+                    Button { selected = play } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(play.title ?? "Tracked title")
+                            Text(play.season >= 0 ? "S\(play.season) E\(play.episode) · \(Date(timeIntervalSince1970: play.watchedAt / 1000).formatted(date: .abbreviated, time: .shortened))" : Date(timeIntervalSince1970: play.watchedAt / 1000).formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+                        }
+                    }.buttonStyle(.plain)
+                }
+                if !complete { Button(loading ? "Loading…" : "Load more") { Task { await load() } }.disabled(loading) }
+            }
+        }
+        .navigationTitle("Rewatch Timeline")
+        .task { await load() }
+        .alert("Remove this play?", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
+            Button("Remove Play", role: .destructive) { Task { await removeSelected() } }
+            Button("Cancel", role: .cancel) { selected = nil }
+        } message: { Text("Only this selected play is removed. A retry is safe if the connection fails.") }
+    }
+
+    private var periodPlays: [NovaTrackerHistoryItem] {
+        let calendar = Calendar.current
+        let component: Calendar.Component = period == 0 ? .weekOfYear : period == 1 ? .month : .year
+        guard let interval = calendar.dateInterval(of: component, for: Date()) else { return [] }
+        return plays.filter { interval.contains(Date(timeIntervalSince1970: $0.watchedAt / 1000)) }
+    }
+
+    private func load() async {
+        guard !loading || plays.isEmpty else { return }; loading = true
+        defer { loading = false }
+        guard let page = await env.novaTracker.watchHistoryPage(cursor: cursor) else { return }
+        plays.append(contentsOf: page.items); cursor = page.nextCursor; complete = page.complete
+    }
+    private func removeSelected() async {
+        guard let play = selected else { return }; selected = nil
+        if await env.novaTracker.deleteHistoryPlay(play.id) { plays.removeAll { $0.id == play.id } }
+        else { ToastCenter.shared.show("Play was not removed", systemImage: "exclamationmark.triangle") }
+    }
+}
+
+private struct NovaTrackerContinueView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @State private var items: [ContinueEntry] = []
+    @State private var conflicts: [String: (library: ContinueEntry, tracker: ContinueEntry)] = [:]
+    @State private var loading = true
+    private struct ContinueEntry: Identifiable {
+        let id: String
+        let title: String
+        let episode: String?
+        let percent: Int
+        let source: String
+        let updatedAt: Date
+        let catalog: CatalogItem?
+    }
+    var body: some View {
+        List {
+            Section("Merged progress") {
+                Text("One position per stable title and episode. Library includes iCloud checkpoints already applied on this device; Tracker returns up to 200 recent positions. Tracker-only titles have no promised play source.")
+                    .foregroundStyle(Theme.Colors.textSecondary)
+                if loading { ProgressView("Loading progress…") }
+                ForEach(items) { item in
+                    HStack {
+                        NavigationLink {
+                            if let catalog = item.catalog { ContentDetailView(item: catalog) }
+                            else { Text("This Tracker title has no stable catalog identity on this device.") }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.title)
+                                Text("\(item.episode.map { "\($0) · " } ?? "")\(item.percent)% · \(item.source)")
+                                    .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+                            }
+                        }
+                        if conflicts[item.id] != nil {
+                            Menu("Progress source") {
+                                Button("Use library position") { chooseAuthority("library", for: item.id) }
+                                Button("Use Tracker position") { chooseAuthority("tracker", for: item.id) }
+                            }
+                        }
+                    }
+                }
+                if !loading && items.isEmpty { Text("No progress yet") }
+            }
+        }.navigationTitle("Continue Watching")
+            .task { await load() }
+    }
+
+    private func load() async {
+        var merged: [String: ContinueEntry] = [:]
+        var choices: [String: (library: ContinueEntry, tracker: ContinueEntry)] = [:]
+        for local in env.library.items where local.hasResumePoint {
+            let key = local.contentKey
+            let percent = local.duration.flatMap { $0 > 0 ? Int(100 * local.lastPlayedPosition / $0) : nil } ?? 0
+            merged[key] = ContinueEntry(id: key, title: local.seriesTitle ?? local.title,
+                                        episode: local.episode?.label, percent: min(99, max(0, percent)),
+                                        source: "Library (including applied iCloud)",
+                                        updatedAt: local.lastPlayedDate ?? .distantPast,
+                                        catalog: local.asCatalogItem())
+        }
+        for remote in await env.novaTracker.continueWatching() {
+            let type: ContentType = remote.mediaType == "show" ? .series : .movie
+            let cid = ContentID(imdb: remote.imdb, tmdb: remote.tmdb, type: type)
+            guard !cid.stableKey.hasPrefix("unknown:") else { continue }
+            let key = cid.stableKey + (remote.season >= 0 ? "|s\(remote.season)e\(remote.episode)" : "")
+            let date = Date(timeIntervalSince1970: remote.updatedAt / 1000)
+            let catalog = CatalogItem(contentID: cid, title: remote.title ?? "Tracked title", year: remote.year)
+            let tracker = ContinueEntry(id: key, title: remote.title ?? "Tracked title",
+                                        episode: remote.season >= 0 ? "S\(remote.season)E\(remote.episode)" : nil,
+                                        percent: min(99, max(0, Int(remote.position))), source: "Nova Tracker",
+                                        updatedAt: date, catalog: catalog)
+            if let current = merged[key], current.source.hasPrefix("Library") {
+                choices[key] = (current, tracker)
+                let preferred = UserDefaults.standard.string(forKey: "nova.continueAuthority.\(key)")
+                merged[key] = preferred == "library" ? current : preferred == "tracker" ? tracker
+                    : (current.updatedAt >= tracker.updatedAt ? current : tracker)
+            } else { merged[key] = tracker }
+        }
+        conflicts = choices
+        items = merged.values.sorted {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.id < $1.id
+        }
+        loading = false
+    }
+
+    private func chooseAuthority(_ source: String, for key: String) {
+        guard let pair = conflicts[key], let index = items.firstIndex(where: { $0.id == key }) else { return }
+        UserDefaults.standard.set(source, forKey: "nova.continueAuthority.\(key)")
+        items[index] = source == "library" ? pair.library : pair.tracker
+    }
+}
+
 private struct NovaTrackerListView: View {
     @EnvironmentObject private var env: AppEnvironment
     @Environment(\.dismiss) private var dismiss
@@ -505,6 +908,9 @@ private struct NovaTrackerListView: View {
     @State private var working = false
     @State private var error: String?
     @State private var confirmingDelete = false
+    @State private var titleSearch = ""
+    @State private var titleOrder = 0
+    @State private var seriesOnly = false
 
     init(list: NovaTrackerList, onChanged: @escaping @MainActor () async -> Void) {
         self.list = list
@@ -516,6 +922,7 @@ private struct NovaTrackerListView: View {
     var body: some View {
         SettingsScreen(title: savedName) {
             SettingsGroup(header: "List", rows: [AnyView(nameRow), AnyView(deleteButton)])
+            SettingsGroup(header: "Find and order", rows: [AnyView(listControls)])
             SettingsGroup(header: "Titles", rows: titleRows)
         }
         .task { await reload() }
@@ -546,6 +953,39 @@ private struct NovaTrackerListView: View {
         .disabled(working)
     }
 
+    private var listControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("Filter titles", text: $titleSearch)
+                .accessibilityLabel("Filter list titles")
+            Picker("Sort", selection: $titleOrder) {
+                Text("Title A to Z").tag(0)
+                Text("Title Z to A").tag(1)
+                Text("Newest year").tag(2)
+                Text("Oldest year").tag(3)
+            }
+            Toggle("Series only", isOn: $seriesOnly)
+        }
+        .padding(.horizontal, SettingsMetrics.rowSpacing)
+        .padding(.vertical, 8)
+    }
+
+    private var visibleItems: [CatalogItem] {
+        let filtered = items.filter {
+            (!seriesOnly || $0.isSeries) &&
+            (titleSearch.isEmpty || $0.title.localizedStandardContains(titleSearch))
+        }
+        return filtered.sorted { a, b in
+            switch titleOrder {
+            case 1: return a.title.localizedStandardCompare(b.title) == .orderedDescending ||
+                (a.title == b.title && String(describing: a.id) > String(describing: b.id))
+            case 2: return (a.year ?? 0, a.title, String(describing: a.id)) > (b.year ?? 0, b.title, String(describing: b.id))
+            case 3: return (a.year ?? 9999, a.title, String(describing: a.id)) < (b.year ?? 9999, b.title, String(describing: b.id))
+            default: return a.title.localizedStandardCompare(b.title) == .orderedAscending ||
+                (a.title == b.title && String(describing: a.id) < String(describing: b.id))
+            }
+        }
+    }
+
     private var titleRows: [AnyView] {
         var rows: [AnyView] = []
         if loading { rows.append(AnyView(ProgressView("Loading titles…"))) }
@@ -554,10 +994,10 @@ private struct NovaTrackerListView: View {
                 Text(error)
                 Button("Retry") { Task { await reload() } }
             }.padding(.horizontal, SettingsMetrics.rowSpacing)))
-        } else if !loading && items.isEmpty {
-            rows.append(AnyView(Text("No titles in this list").padding(.horizontal, SettingsMetrics.rowSpacing)))
+        } else if !loading && visibleItems.isEmpty {
+            rows.append(AnyView(Text(items.isEmpty ? "No titles in this list" : "No titles match these filters").padding(.horizontal, SettingsMetrics.rowSpacing)))
         }
-        rows.append(contentsOf: items.map { item in
+        rows.append(contentsOf: visibleItems.map { item in
             AnyView(HStack {
                 NavigationLink { ContentDetailView(item: item) } label: {
                     SettingsRow(icon: "film", color: Theme.Colors.iconSilver,

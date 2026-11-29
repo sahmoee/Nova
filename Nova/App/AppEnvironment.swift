@@ -86,6 +86,7 @@ final class AppEnvironment: ObservableObject {
     }
 
     init() {
+        _ = SMBSharesModel.shared
         let lib = LibraryStore()
         self.library = lib
         self.mediaServers = MediaServerStore(library: lib)
@@ -113,8 +114,6 @@ final class AppEnvironment: ObservableObject {
         let novaTrackerClient = NovaTrackingProvider()
         self.novaTracker = novaTrackerClient
         self.trackers = TrackingHub([novaTrackerClient, simklClient, tmdbAccount])
-        // Pull the first-party tracker's data into the on-device cache at launch.
-        Task { await novaTrackerClient.sync() }
         let os = OpenSubtitlesClient()
         self.openSubtitles = os
         let addonCli = StremioAddonClient()

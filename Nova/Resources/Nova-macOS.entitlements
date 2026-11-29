@@ -35,5 +35,10 @@
 	<array>
 		<string>group.nova.ios</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+		<string>$(AppIdentifierPrefix)com.nova.app.secrets</string>
+	</array>
 </dict>
 </plist>

@@ -12,15 +12,32 @@ import SwiftUI
 import UIKit
 #endif
 
+/// iPad title detail uses the navigation column's width, not the physical screen.
+struct NovaPadTitleLayout {
+    let isPad: Bool
+    let width: CGFloat
+    let accessibilityText: Bool
+
+    var usesNarrowArtwork: Bool { isPad && width < 620 }
+    var movesActionsBelowArtwork: Bool { usesNarrowArtwork || (isPad && accessibilityText) }
+    var usesTwoPanels: Bool { isPad && width >= 900 && !accessibilityText }
+}
+
 struct ContentDetailView: View {
     let initialItem: CatalogItem
 
     @EnvironmentObject private var env: AppEnvironment
+    @StateObject private var profiles = ViewingProfileStore.shared
+    @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    #endif
     @Environment(\.dynamicAccent) private var accent
     @State private var item: CatalogItem
     @State private var isHydrating = false
     @State private var selectedSeason: Int?
     @State private var streamTarget: StreamTarget?
+    @State private var selectedLocalCopy: MediaItem?
     @State private var favoriteRefresh = false   // toggles to re-read favorite state
     @State private var trailerURL: URL?          // fetched from TMDB if available
     @State private var logoURL: URL?             // TMDB clear logo for the title header
@@ -35,6 +52,16 @@ struct ContentDetailView: View {
     @State private var novaRating: Int? = nil
     @State private var novaTrackLoaded = false
     @State private var novaCustomLists: [NovaTrackerList] = []
+    @State private var airDateAlerts = false
+    @State private var holdReason = ""
+    @State private var holdSince = Date()
+    @State private var annotationIdentity: String?
+
+    private var currentAnnotationIdentity: String? {
+        guard let token = AppConfig.shared.value(for: .novaTrackerToken), !token.isEmpty else { return nil }
+        return LocalTrackerAnnotation.identity(token: token, profileID: profiles.activeProfileID,
+                                               contentID: item.contentID)
+    }
 
     init(item: CatalogItem) {
         self.initialItem = item
@@ -52,6 +79,7 @@ struct ContentDetailView: View {
 
     var body: some View {
         GeometryReader { proxy in
+            let tablet = tabletLayout(width: proxy.size.width)
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                     // The hero column is handed the concrete container width rather
@@ -60,15 +88,16 @@ struct ContentDetailView: View {
                     // both edges — which is how the description and the action rail
                     // kept ending up cut off. Passing the width down means every
                     // child is proposed a width that actually fits.
-                    heroHeader(width: proxy.size.width, screenHeight: proxy.size.height)
+                    heroHeader(width: proxy.size.width, screenHeight: proxy.size.height,
+                               actionsBelowArtwork: Theme.isCompact || tablet.movesActionsBelowArtwork,
+                               usesNarrowPadArtwork: tablet.usesNarrowArtwork)
 
-                    if Theme.isCompact {
-                        compactHeroDetails
+                    if Theme.isCompact || tablet.movesActionsBelowArtwork {
+                        compactHeroDetails(adaptsForPad: tablet.isPad)
                             .frame(width: proxy.size.width, alignment: .leading)
                     }
 
-                    novaTrackingPanel
-                        .frame(width: proxy.size.width, alignment: .leading)
+                    titleStatusPanels(width: proxy.size.width, tablet: tablet)
 
                     if item.isSeries {
                         seriesBody
@@ -111,6 +140,9 @@ struct ContentDetailView: View {
             StreamPickerView(catalog: target.catalog, episode: target.episode,
                              forceManual: target.forceManual)
         }
+        .novaFullScreenCover(item: $selectedLocalCopy) { copy in
+            NavigationStack { PlayerView(item: copy) }
+        }
         .task { await hydrate() }
         .task(id: item.contentID.tmdb) { await fetchTrailer() }
         .task(id: item.contentID.tmdb) { await fetchExtras() }
@@ -122,6 +154,30 @@ struct ContentDetailView: View {
         .onAppear { AccentManager.shared.deriveAccent(from: item.posterURL ?? item.backdropURL) }
         .onDisappear { AccentManager.shared.reset() }
         .toolbarBackground(.hidden, for: .navigationBar)
+    }
+
+    private func tabletLayout(width: CGFloat) -> NovaPadTitleLayout {
+        #if os(iOS)
+        NovaPadTitleLayout(isPad: Theme.isPad, width: width,
+                           accessibilityText: dynamicTypeSize.isAccessibilitySize)
+        #else
+        NovaPadTitleLayout(isPad: false, width: width, accessibilityText: false)
+        #endif
+    }
+
+    private func titleStatusPanels(width: CGFloat, tablet: NovaPadTitleLayout) -> some View {
+        // AnyLayout retains the tracking controls and their tasks as the window resizes.
+        let layout = tablet.usesTwoPanels
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: Theme.Spacing.sm))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Spacing.md))
+        let spacing = tablet.usesTwoPanels ? Theme.Spacing.sm : 0
+        let panelWidth = tablet.usesTwoPanels ? max(1, (width - spacing) / 2) : width
+        return layout {
+            novaTrackingPanel(adaptsForPad: tablet.isPad)
+                .frame(width: panelWidth, alignment: .leading)
+            sourceAuthorityPanel
+                .frame(width: panelWidth, alignment: .leading)
+        }
     }
 
     /// Movies only: after a short pause on the page, quietly resolve the stream list
@@ -139,12 +195,12 @@ struct ContentDetailView: View {
 
     // MARK: - Hero header (centered, Apple TV style)
 
-    /// The backdrop height, sized to the device so it scales across iPhone sizes and
-    /// iPad instead of being a fixed number. About 48% of screen height on iOS,
-    /// clamped to a comfortable range; a larger fixed value on tvOS.
-    private func heroHeight(screenHeight: CGFloat) -> CGFloat {
+    /// Adapt artwork to the available vertical space. Narrow iPad windows save
+    /// room for the overview and controls below the artwork.
+    private func heroHeight(screenHeight: CGFloat, usesNarrowPadArtwork: Bool) -> CGFloat {
         #if os(iOS)
         if Theme.isPad {
+            if usesNarrowPadArtwork { return min(max(screenHeight * 0.48, 240), 480) }
             return min(max(screenHeight * 0.62, 560), 820)
         }
         return min(max(screenHeight * 0.68, 520), 690)
@@ -153,18 +209,21 @@ struct ContentDetailView: View {
         #endif
     }
 
-    private func heroHeader(width: CGFloat, screenHeight: CGFloat) -> some View {
+    private func heroHeader(width: CGFloat, screenHeight: CGFloat, actionsBelowArtwork: Bool,
+                            usesNarrowPadArtwork: Bool) -> some View {
         #if os(tvOS)
-        omniTitleHero(width: width, height: screenHeight * 0.9)
+        omniTitleHero(width: width, height: screenHeight * 0.9, actionsBelowArtwork: actionsBelowArtwork)
         #else
-        omniTitleHero(width: width, height: heroHeight(screenHeight: screenHeight))
+        omniTitleHero(width: width,
+                      height: heroHeight(screenHeight: screenHeight, usesNarrowPadArtwork: usesNarrowPadArtwork),
+                      actionsBelowArtwork: actionsBelowArtwork)
         #endif
     }
 
     /// Omni-style title header: full-bleed backdrop, clear logo (or serif title),
-    /// metadata, overview and one action row. iPhone moves the overview and actions
-    /// below the artwork (see compactHeroDetails).
-    private func omniTitleHero(width: CGFloat, height: CGFloat) -> some View {
+    /// metadata, overview and one action row. Compact and accessibility-friendly
+    /// layouts move the overview and actions below the artwork.
+    private func omniTitleHero(width: CGFloat, height: CGFloat, actionsBelowArtwork: Bool) -> some View {
         ZStack(alignment: .bottomLeading) {
             CachedAsyncImage(url: item.backdropURL ?? item.posterURL, maxPixel: 1920) { image in
                 image.resizable().aspectRatio(contentMode: .fill)
@@ -190,7 +249,7 @@ struct ContentDetailView: View {
                     .font(.appFont(metaFontSize, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.78))
                     .lineLimit(2)
-                if !Theme.isCompact {
+                if !actionsBelowArtwork {
                     if let overview = item.overview, !overview.isEmpty {
                         Text(overview)
                             .font(.appFont(metaFontSize))
@@ -202,9 +261,9 @@ struct ContentDetailView: View {
                 }
             }
             .foregroundStyle(.white)
-            .frame(maxWidth: min(width - OmniStyle.edge * 2, titleColumnWidth), alignment: .leading)
+            .frame(maxWidth: max(1, min(width - OmniStyle.edge * 2, titleColumnWidth)), alignment: .leading)
             .padding(.horizontal, OmniStyle.edge)
-            .padding(.bottom, Theme.isCompact ? 18 : 56)
+            .padding(.bottom, actionsBelowArtwork ? 18 : 56)
         }
         .frame(width: width, height: height)
         .clipped()
@@ -320,18 +379,24 @@ struct ContentDetailView: View {
     private var logoMaxHeight: CGFloat { Theme.isPad ? 150 : 96 }
     #endif
 
-    /// iPhone-only: the overview and both action rails render here, full width and
-    /// below the backdrop, so the secondary action tiles wrap several per row instead
-    /// of stacking in a narrow column over the artwork. On iPad these stay overlaid in
-    /// the hero (see heroHeader).
-    private var compactHeroDetails: some View {
+    /// Keeping actions out of narrow artwork makes them discoverable rather than cropped.
+    private func compactHeroDetails(adaptsForPad: Bool) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             if let overview = item.overview, !overview.isEmpty {
                 OmniExpandableText(text: overview)
                     .padding(.horizontal, OmniStyle.edge)
             }
-            omniActionRow
-                .padding(.horizontal, OmniStyle.edge)
+            if adaptsForPad {
+                ViewThatFits(in: .horizontal) {
+                    omniActionRow.fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, OmniStyle.edge)
+                    ScrollView(.horizontal) {
+                        omniActionRow.padding(.horizontal, OmniStyle.edge)
+                    }
+                }
+            } else {
+                omniActionRow.padding(.horizontal, OmniStyle.edge)
+            }
         }
     }
 
@@ -345,48 +410,20 @@ struct ContentDetailView: View {
         ("dropped", "Dropped"),
     ]
 
-    private var novaTrackingPanel: some View {
+    private func novaTrackingPanel(adaptsForPad: Bool) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             Text("Tracking")
                 .font(.appFont(18, weight: .bold))
                 .foregroundStyle(Theme.Colors.textSecondary)
-            HStack(spacing: Theme.Spacing.sm) {
-                Menu {
-                    ForEach(Self.novaStatuses, id: \.0) { value, label in
-                        Button(label) { setNovaStatus(value) }
+            Group {
+                if adaptsForPad {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: Theme.Spacing.sm) { trackingActions }
+                            .fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: Theme.Spacing.sm) { trackingActions }
                     }
-                    if novaStatus != nil {
-                        Divider()
-                        Button("Remove from list", role: .destructive) { setNovaStatus("none") }
-                    }
-                } label: {
-                    novaChip(icon: "list.bullet",
-                             text: Self.novaStatuses.first(where: { $0.0 == novaStatus })?.1 ?? "Add to list",
-                             active: novaStatus != nil)
-                }
-                Menu {
-                    if novaCustomLists.isEmpty {
-                        Text("Create a custom list in Settings")
-                    } else {
-                        ForEach(novaCustomLists) { list in
-                            Button(list.name) { addToNovaList(list) }
-                        }
-                    }
-                } label: {
-                    novaChip(icon: "text.badge.plus", text: "Custom list", active: false)
-                }
-                Menu {
-                    ForEach(Array((1...10).reversed()), id: \.self) { r in
-                        Button("\(r)/10") { rateNova(r) }
-                    }
-                    if novaRating != nil {
-                        Divider()
-                        Button("Clear rating", role: .destructive) { rateNova(0) }
-                    }
-                } label: {
-                    novaChip(icon: "star.fill",
-                             text: novaRating.map { "\($0)/10" } ?? "Rate",
-                             active: novaRating != nil)
+                } else {
+                    HStack(spacing: Theme.Spacing.sm) { trackingActions }
                 }
             }
             #if os(macOS)
@@ -395,9 +432,167 @@ struct ContentDetailView: View {
             .buttonStyle(.glass)
             #endif
             .buttonBorderShape(.roundedRectangle(radius: 14))
+            #if os(iOS)
+            if item.isSeries, let tmdbID = item.contentID.tmdb {
+                Toggle("Air date alerts for this series", isOn: $airDateAlerts)
+                    .font(.appFont(15))
+                    .accessibilityHint("Local alert at 9 AM on the scheduled air date; stream availability is unknown")
+                    .onAppear { airDateAlerts = env.episodeNotifier.airDateAlertsEnabled(tmdbID: tmdbID) }
+                    .onChange(of: airDateAlerts) { _, enabled in
+                        Task { await env.episodeNotifier.setAirDateAlerts(for: item, enabled: enabled) }
+                    }
+            }
+            #endif
+            if (novaStatus == "hold" || novaStatus == "dropped") && !item.contentID.stableKey.hasPrefix("unknown:") {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Private reason (optional)", text: $holdReason, axis: .vertical)
+                        .lineLimit(1...3)
+                        .onChange(of: holdReason) { _, _ in saveHoldAnnotation() }
+                        .disabled(annotationIdentity != currentAnnotationIdentity)
+                    Text("Since \(holdSince.formatted(date: .abbreviated, time: .omitted)) · Stored on this device")
+                        .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+                    #if os(iOS)
+                    if !holdReason.isEmpty, annotationIdentity == currentAnnotationIdentity {
+                        ShareLink("Export private reason", item: "\(item.title) · \(holdSince.formatted(date: .numeric, time: .omitted))\n\(holdReason)")
+                    }
+                    #endif
+                    Button("Delete private reason") {
+                        holdReason = ""
+                        if annotationIdentity == currentAnnotationIdentity, let annotationIdentity {
+                            LocalTrackerAnnotation.remove(annotationIdentity)
+                        }
+                    }
+                    .disabled(holdReason.isEmpty || annotationIdentity != currentAnnotationIdentity)
+                }
+                .padding(.vertical, 8)
+            }
         }
         .padding(.horizontal, Theme.Spacing.edge)
-        .task { await loadNovaState() }
+        .task(id: profiles.activeProfileID) { await loadNovaState() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await loadNovaState() } }
+        }
+    }
+
+    @ViewBuilder
+    private var trackingActions: some View {
+        Menu {
+            ForEach(Self.novaStatuses, id: \.0) { value, label in
+                Button(label) { setNovaStatus(value) }
+            }
+            if novaStatus != nil {
+                Divider()
+                Button("Remove from list", role: .destructive) { setNovaStatus("none") }
+            }
+        } label: {
+            novaChip(icon: "list.bullet",
+                     text: Self.novaStatuses.first(where: { $0.0 == novaStatus })?.1 ?? "Add to list",
+                     active: novaStatus != nil)
+        }
+        Menu {
+            if novaCustomLists.isEmpty {
+                Text("Create a custom list in Settings")
+            } else {
+                ForEach(novaCustomLists) { list in
+                    Button(list.name) { addToNovaList(list) }
+                }
+            }
+        } label: {
+            novaChip(icon: "text.badge.plus", text: "Custom list", active: false)
+        }
+        Menu {
+            ForEach(Array((1...10).reversed()), id: \.self) { r in
+                Button("\(r)/10") { rateNova(r) }
+            }
+            if novaRating != nil {
+                Divider()
+                Button("Clear rating", role: .destructive) { rateNova(0) }
+            }
+        } label: {
+            novaChip(icon: "star.fill",
+                     text: novaRating.map { "\($0)/10" } ?? "Rate",
+                     active: novaRating != nil)
+        }
+    }
+
+    private var sourceAuthorityPanel: some View {
+        let copies = env.library.items.filter {
+            $0.contentID?.stableKey == item.contentID.stableKey &&
+            !item.contentID.stableKey.hasPrefix("unknown:")
+        }
+        let labels = Array(Set(copies.flatMap {
+            [$0.sourceType.displayName] + $0.alternateSources.map { $0.sourceType.displayName }
+        })).sorted()
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("Sources and progress")
+                .font(.appFont(18, weight: .bold))
+            Text(labels.isEmpty ? "No saved playable source is known on this device" : "Saved source types: \(labels.joined(separator: ", "))")
+            if let latest = copies.compactMap(\.lastPlayedDate).max() {
+                Text("Library progress updated \(latest.formatted(date: .abbreviated, time: .shortened)); may include applied iCloud progress")
+            }
+            Text("Tracker status and rating are separate from local playback progress. Choosing a stream does not replace either record.")
+            if !item.isSeries {
+                ForEach(copies) { copy in
+                    let locations = [MediaSourceLocation(sourceType: copy.sourceType, playbackURL: copy.playbackURL,
+                                                         mediaServerID: copy.metadata.mediaServerID,
+                                                         mediaServerItemID: copy.metadata.mediaServerItemID)] + copy.alternateSources
+                    ForEach(locations, id: \.identity) { location in
+                        Button("Choose \(location.sourceType.displayName) copy") {
+                            chooseLocalCopy(copy, location: location)
+                        }
+                        .accessibilityHint("This saved source may need to reconnect before playback")
+                        if location.identity != LibraryMutationPolicy.location(copy).identity,
+                           location.playbackURL.scheme != "nova" {
+                            Button("Prefer \(location.sourceType.displayName) copy") {
+                                preferLocalCopy(copy, location: location)
+                            }
+                            .accessibilityHint("Changes the preferred saved source and keeps the other copy")
+                        }
+                    }
+                }
+            }
+            if item.isSeries {
+                Text("Select an episode below to choose its stream.")
+            } else {
+                Button("Choose a stream") {
+                    streamTarget = StreamTarget(catalog: item, episode: nil, forceManual: true)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .font(.appFont(14))
+        .foregroundStyle(Theme.Colors.textSecondary)
+        .padding(.horizontal, Theme.Spacing.edge)
+    }
+
+    private func chooseLocalCopy(_ copy: MediaItem, location: MediaSourceLocation) {
+        var chosen = copy
+        chosen.sourceType = location.sourceType
+        chosen.playbackURL = location.playbackURL
+        chosen.metadata.mediaServerID = location.mediaServerID
+        chosen.metadata.mediaServerItemID = location.mediaServerItemID
+        if chosen.isDirectPlay {
+            selectedLocalCopy = chosen
+        } else {
+            let episode = copy.episode.flatMap { ref in
+                item.allEpisodes.first { $0.season == ref.season && $0.number == ref.number }
+            }
+            streamTarget = StreamTarget(catalog: item, episode: episode, forceManual: true)
+        }
+    }
+
+    private func preferLocalCopy(_ copy: MediaItem, location: MediaSourceLocation) {
+        var preferred = copy
+        let former = LibraryMutationPolicy.location(copy)
+        preferred.sourceType = location.sourceType
+        preferred.playbackURL = location.playbackURL
+        preferred.metadata.mediaServerID = location.mediaServerID
+        preferred.metadata.mediaServerItemID = location.mediaServerItemID
+        preferred.alternateSources.removeAll { $0.identity == location.identity }
+        if !preferred.alternateSources.contains(where: { $0.identity == former.identity }) {
+            preferred.alternateSources.insert(former, at: 0)
+        }
+        env.library.update(preferred)
     }
 
     private func novaChip(icon: String, text: String, active: Bool) -> some View {
@@ -419,18 +614,41 @@ struct ContentDetailView: View {
     }
 
     private func loadNovaState() async {
-        guard !novaTrackLoaded else { return }
+        let identity = currentAnnotationIdentity
         novaTrackLoaded = true
         if let state = await env.novaTracker.itemState(item.contentID) {
+            guard identity == currentAnnotationIdentity else { return }
             novaStatus = state.status
             novaRating = state.rating
         }
         novaCustomLists = await env.novaTracker.customLists()
+        guard identity == currentAnnotationIdentity else { return }
+        annotationIdentity = identity
+        if let token = AppConfig.shared.value(for: .novaTrackerToken), !token.isEmpty {
+            LocalTrackerAnnotation.migrateLegacyScope(for: token)
+        }
+        let annotation = identity.flatMap { LocalTrackerAnnotation.load($0) }
+        holdReason = annotation?.reason ?? ""
+        holdSince = annotation?.date ?? Date()
     }
     private func setNovaStatus(_ value: String) {
         novaStatus = (value == "none") ? nil : value
+        if value == "hold" || value == "dropped" {
+            if let identity = currentAnnotationIdentity,
+               LocalTrackerAnnotation.load(identity) == nil {
+                holdSince = Date()
+                saveHoldAnnotation()
+            }
+        }
         Haptics.selection()
         Task { await env.novaTracker.setStatus(value, for: item) }
+    }
+
+    private func saveHoldAnnotation() {
+        guard annotationIdentity == currentAnnotationIdentity,
+              let annotationIdentity else { return }
+        LocalTrackerAnnotation.save(.init(reason: String(holdReason.prefix(200)), date: holdSince),
+                                    for: annotationIdentity)
     }
     private func rateNova(_ r: Int) {
         novaRating = r > 0 ? r : nil
@@ -687,6 +905,40 @@ struct ContentDetailView: View {
                 // Episode rail: wide 16:9 cards with the episode info overlaid on the
                 // still (title, number, synopsis), matching the reference.
                 if let season = seasons.first(where: { $0.number == activeSeason }) {
+                    let episodeCopies = env.library.items.filter {
+                        $0.contentID?.stableKey == item.contentID.stableKey && $0.episode?.season == season.number
+                    }
+                    let watchedCount = season.episodes.filter {
+                        env.library.isEpisodeWatched(imdb: item.contentID.imdb, tmdb: item.contentID.tmdb,
+                                                     season: $0.season, number: $0.number)
+                    }.count
+                    Text("\(watchedCount) of \(season.episodes.count) known episodes watched on this device")
+                        .font(.appFont(15))
+                        .foregroundStyle(Theme.Colors.textSecondary)
+                        .padding(.horizontal, Theme.Spacing.edge)
+                    if !episodeCopies.isEmpty {
+                        Menu("Choose a saved episode copy") {
+                            ForEach(episodeCopies) { copy in
+                                let locations = [MediaSourceLocation(sourceType: copy.sourceType, playbackURL: copy.playbackURL,
+                                                                     mediaServerID: copy.metadata.mediaServerID,
+                                                                     mediaServerItemID: copy.metadata.mediaServerItemID)] + copy.alternateSources
+                                ForEach(locations, id: \.identity) { location in
+                                    Button("\(copy.episode?.label ?? "Episode") · \(location.sourceType.displayName)") {
+                                        chooseLocalCopy(copy, location: location)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, Theme.Spacing.edge)
+                    }
+                    if let resume = season.episodes.first(where: {
+                        env.library.isEpisodeInProgress(imdb: item.contentID.imdb, tmdb: item.contentID.tmdb,
+                                                        season: $0.season, number: $0.number)
+                    }) {
+                        Text("Resume \(resume.label) when you choose a stream")
+                            .font(.appFont(15, weight: .semibold))
+                            .padding(.horizontal, Theme.Spacing.edge)
+                    }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(alignment: .top, spacing: Theme.Spacing.md) {
                             ForEach(season.episodes) { ep in
@@ -727,7 +979,7 @@ struct ContentDetailView: View {
         let cardWidth = Theme.scaled(330, min: 280)
         return Button { streamTarget = StreamTarget(catalog: item, episode: ep) } label: {
             ZStack(alignment: .bottomLeading) {
-                CachedAsyncImage(url: ep.stillURL ?? item.backdropURL ?? item.posterURL, maxPixel: 780) { image in
+                CachedAsyncImage(url: EpisodeSpoilerPolicy.stillURL(ep, in: item, library: env.library) ?? item.backdropURL ?? item.posterURL, maxPixel: 780) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
                     Rectangle().fill(Theme.Colors.card).shimmering()
@@ -742,11 +994,11 @@ struct ContentDetailView: View {
                     Text("EPISODE \(ep.number)")
                         .font(.appFont(13, weight: .bold))
                         .foregroundStyle(.white.opacity(0.85))
-                    Text(ep.displayTitle)
+                    Text(EpisodeSpoilerPolicy.displayTitle(ep, in: item, library: env.library))
                         .font(.appFont(19, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if let overview = ep.overview, !overview.isEmpty {
+                    if let overview = EpisodeSpoilerPolicy.overview(ep, in: item, library: env.library), !overview.isEmpty {
                         Text(overview)
                             .font(.appFont(15))
                             .foregroundStyle(.white.opacity(0.85))
@@ -810,7 +1062,7 @@ struct ContentDetailView: View {
             HStack(spacing: Theme.Spacing.md) {
                 // Episode still art in proper 16:9 shape (falls back to the show poster
                 // cropped to 16:9 when a still isn't available), so nothing stretches.
-                EpisodeStill(stillURL: ep.stillURL, fallbackURL: item.backdropURL ?? item.posterURL,
+                EpisodeStill(stillURL: EpisodeSpoilerPolicy.stillURL(ep, in: item, library: env.library), fallbackURL: item.backdropURL ?? item.posterURL,
                              width: Theme.scaled(150, min: 116))
                     .opacity(watched ? 0.55 : 1)
                     .overlay(alignment: .bottomLeading) {
@@ -828,7 +1080,7 @@ struct ContentDetailView: View {
                     }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(ep.label) · \(ep.displayTitle)")
+                    Text("\(ep.label) · \(EpisodeSpoilerPolicy.displayTitle(ep, in: item, library: env.library))")
                         .font(.appFont(22, weight: .semibold))
                         .foregroundStyle(watched ? Theme.Colors.textSecondary : Theme.Colors.textPrimary)
                         .lineLimit(1)
@@ -838,7 +1090,7 @@ struct ContentDetailView: View {
                             .font(.appFont(15))
                             .foregroundStyle(Theme.Colors.textTertiary)
                     }
-                    if let overview = ep.overview, !overview.isEmpty {
+                    if let overview = EpisodeSpoilerPolicy.overview(ep, in: item, library: env.library), !overview.isEmpty {
                         Text(overview)
                             .font(.appFont(17))
                             .foregroundStyle(Theme.Colors.textSecondary)
@@ -901,13 +1153,12 @@ struct ContentDetailView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-
     #if os(tvOS)
     private func televisionEpisodeCard(_ ep: EpisodeInfo) -> some View {
         let watched = env.library.isEpisodeWatched(imdb: item.contentID.imdb, tmdb: item.contentID.tmdb, season: ep.season, number: ep.number)
         return Button { streamTarget = StreamTarget(catalog: item, episode: ep) } label: {
             VStack(alignment: .leading, spacing: 10) {
-                CachedAsyncImage(url: ep.stillURL ?? item.backdropURL ?? item.posterURL, maxPixel: 780) { image in
+                CachedAsyncImage(url: EpisodeSpoilerPolicy.stillURL(ep, in: item, library: env.library) ?? item.backdropURL ?? item.posterURL, maxPixel: 780) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: { Rectangle().fill(Theme.Colors.card) }
                 .frame(width: 350, height: 197).clipped()
@@ -916,9 +1167,9 @@ struct ContentDetailView: View {
                     if watched { Image(systemName: "checkmark.circle.fill").font(.system(size: 25)).padding(12).shadow(radius: 4) }
                 }
                 Text("EPISODE \(ep.number)").font(.system(size: 17, weight: .semibold)).foregroundStyle(.white.opacity(0.7))
-                Text(ep.displayTitle).font(.system(size: 22, weight: .semibold)).lineLimit(2)
+                Text(EpisodeSpoilerPolicy.displayTitle(ep, in: item, library: env.library)).font(.system(size: 22, weight: .semibold)).lineLimit(2)
                     .frame(height: 54, alignment: .topLeading)
-                Text(ep.overview ?? "").font(.system(size: 20)).foregroundStyle(.white.opacity(0.78)).lineLimit(3)
+                Text(EpisodeSpoilerPolicy.overview(ep, in: item, library: env.library) ?? "").font(.system(size: 20)).foregroundStyle(.white.opacity(0.78)).lineLimit(3)
                     .frame(height: 74, alignment: .topLeading)
             }
             .foregroundStyle(.white).multilineTextAlignment(.leading).frame(width: 350, alignment: .leading)
@@ -1162,7 +1413,6 @@ private extension ContentDetailView {
     }
 }
 
-
 // MARK: - Poster helper
 
 /// A simple async poster/still image with a placeholder.
@@ -1240,7 +1490,6 @@ struct PosterImage: View {
             )
     }
 }
-
 
 // MARK: - Watch progress bar (boxd vibe)
 // Thin playback progress strip for posters / stills (0...100). Amber fill on a faint

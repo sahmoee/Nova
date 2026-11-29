@@ -18,7 +18,7 @@ struct QAUnlockGate: View {
     @State private var code = ""
     @State private var shake = false
     @State private var unlocked = false
-    @State private var showHub = false
+    @State private var wrongCode = false
 
     var body: some View {
         ZStack {
@@ -61,27 +61,26 @@ struct QAUnlockGate: View {
 
             Spacer().frame(height: 48)
 
-            // Code dots
-            HStack(spacing: 16) {
-                ForEach(0..<4, id: \.self) { i in
-                    Circle()
-                        .fill(i < code.count ? Color.accentColor : Color(uiColor: .tertiaryLabel))
-                        .frame(width: 14, height: 14)
-                }
+            SecureField("QA password", text: $code)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .textFieldStyle(.roundedBorder)
+                .submitLabel(.go)
+                .onSubmit(attempt)
+                .frame(maxWidth: 320)
+                .offset(x: shake ? -8 : 0)
+
+            if wrongCode {
+                Text("Incorrect password")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.top, 8)
             }
-            .offset(x: shake ? -8 : 0)
-            .animation(shake ? .default.repeatCount(3, autoreverses: true).speed(4) : .default, value: shake)
 
-            Spacer().frame(height: 8)
-
-            Text("Enter your four-digit access code")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-
-            Spacer().frame(height: 40)
-
-            // Keypad
-            keypad
+            Button("Unlock QA", action: attempt)
+                .buttonStyle(.borderedProminent)
+                .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .padding(.top, 20)
 
             Spacer()
 
@@ -94,46 +93,6 @@ struct QAUnlockGate: View {
         .padding(.horizontal, 32)
     }
 
-    // MARK: Keypad
-
-    private var keypad: some View {
-        VStack(spacing: 16) {
-            ForEach([[1, 2, 3], [4, 5, 6], [7, 8, 9], [0]], id: \.self) { row in
-                HStack(spacing: 24) {
-                    if row == [0] { Color.clear.frame(width: 72, height: 72) }
-                    ForEach(row, id: \.self) { digit in
-                        keypadButton(digit)
-                    }
-                    if row == [0] {
-                        // Backspace
-                        Button {
-                            if !code.isEmpty { code.removeLast() }
-                        } label: {
-                            Image(systemName: "delete.left")
-                                .font(.system(size: 20))
-                                .frame(width: 72, height: 72)
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func keypadButton(_ digit: Int) -> some View {
-        Button {
-            guard code.count < 4 else { return }
-            code.append(String(digit))
-            if code.count == 4 { attempt() }
-        } label: {
-            Text("\(digit)")
-                .font(.system(size: 28, weight: .light))
-                .frame(width: 72, height: 72)
-                .background(Color(uiColor: .secondarySystemBackground), in: Circle())
-        }
-        .foregroundStyle(.primary)
-    }
-
     // MARK: Attempt
 
     private func attempt() {
@@ -141,6 +100,7 @@ struct QAUnlockGate: View {
             unlocked = true
         } else {
             code = ""
+            wrongCode = true
             shake = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { shake = false }
         }

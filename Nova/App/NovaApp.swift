@@ -80,8 +80,13 @@ struct NovaApp: App {
     @UIApplicationDelegateAdaptor(NovaAppDelegate.self) private var appDelegate
     #endif
     @StateObject private var environment = AppEnvironment()
+    @StateObject private var profiles = ViewingProfileStore.shared
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage(UnifiedQASettings.enabledKey) private var qaEnabled = false
+    @AppStorage(UnifiedQASettings.enabledKey) private var qaEnabled = true
+
+    init() {
+        UnifiedQASettings.restoreAvailabilityIfNeeded()
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -113,13 +118,22 @@ struct NovaApp: App {
                 .environmentObject(environment.progress)
                 .environmentObject(environment.settings)
                 .novaThemeBoundary()
+                .onReceive(CloudSync.shared.externalChange) { keys in
+                    guard scenePhase == .active, keys.contains(NovaTrackingProvider.cloudIdentityKey) else { return }
+                    Task { await environment.novaTracker.sync() }
+                }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
                 CloudSync.shared.pull()
-                #if DEBUG
-                Task { await environment.progress.refreshCloudPlayback() }
+                Task { await environment.novaTracker.sync() }
+                #if os(tvOS)
+                environment.library.writeWidgetSnapshot()
                 #endif
+                #if os(iOS) || os(macOS)
+                NovaEpisodeCalendar.shared.redactOwnedUnwatchedEvents(library: environment.library)
+                #endif
+                Task { await environment.progress.refreshCloudPlayback() }
                 environment.episodeNotifier.requestAuthorization()
                 Task { await environment.episodeNotifier.checkForNewStreamableEpisodes() }
             } else if phase == .background {
@@ -130,6 +144,11 @@ struct NovaApp: App {
                     lastWatched: environment.library.continueWatching.first ?? environment.library.recentlyWatched.first)
                 #endif
             }
+        }
+        .onChange(of: profiles.activeProfileID) { _, _ in
+            #if os(iOS) || os(macOS)
+            NovaEpisodeCalendar.shared.redactOwnedUnwatchedEvents(library: environment.library)
+            #endif
         }
     }
 }

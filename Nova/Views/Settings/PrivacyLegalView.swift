@@ -46,12 +46,12 @@ struct PrivacyLegalView: View {
 
                     block(
                         title: "Your data stays on your device",
-                        body: "Your library, watch history, and settings are stored locally. Nova has no advertising or analytics SDK and does not operate an account service. Network requests go only to Apple services and the providers you configure, such as a metadata provider, your media services, your SMB shares, and—if you set one up—your own AI Worker."
+                        body: "Your library, watch history, and settings are stored locally. Nova has no advertising or analytics SDK and does not operate an account service. Network requests go only to Apple services and the providers you configure, such as a metadata provider, your media services, your SMB shares, and the AI provider you explicitly connect."
                     )
 
                     block(
                         title: "AI features",
-                        body: "AI search and AI shelf and playlist building are optional and off until you add your own AI Worker URL. When you use them, the text you type and, for library search, the titles in your library are sent to the Worker you deployed, which forwards them to the Anthropic API to generate suggestions. Nova does not run this service; you do. If you never configure a Worker, no data is sent for AI, and AI library search falls back to a local match on your device. You can stop all AI data sharing at any time by removing the Worker URL in Settings."
+                        body: "AI features are optional. With ChatGPT selected, Nova sends your request and the title context needed for the task directly to OpenAI using your authorized ChatGPT plan connection. Nova does not import your ChatGPT conversations or memories. Credentials stay in this installation’s Keychain and are not synced through iCloud. Manage app allowances and credit spending in ChatGPT settings. If you select the legacy AI service, requests go to that configured service instead. Subscription errors never switch to the legacy service. Choose Local Only or disconnect in Settings to stop AI requests; local library search and cleanup remain available."
                     )
 
                     block(
@@ -89,8 +89,8 @@ struct PrivacyLegalView: View {
                                    detail: "Resolves links through your own account. Nova never sees your password, only the token you authorize.")
                         permission(icon: "externaldrive.connected.to.line.below", source: "SMB",
                                    detail: "Reads the specific network shares you add, on your local network only.")
-                        permission(icon: "sparkles", source: "AI Worker",
-                                   detail: "Receives only the search text you type (and, for library search, your library titles). Off until you add a Worker URL.")
+                        permission(icon: "sparkles", source: "Selected AI provider",
+                                   detail: "Receives your requests and relevant title context when you invoke AI. Choose Local Only to keep these operations on your device.")
                     }
                     .padding(Theme.Spacing.md)
                     .frame(maxWidth: .infinity, alignment: .leading)

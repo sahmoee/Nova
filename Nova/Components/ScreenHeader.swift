@@ -133,3 +133,37 @@ extension View {
         modifier(CinematicGlassSurface(radius: radius))
     }
 }
+
+/// Three independent slots keep the title at the container's midpoint even when
+/// only one side has actions. Equal gutters also prevent the title overlapping
+/// those actions. Callers supply the full, symmetrically padded page width.
+struct CenteredScreenToolbar: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 3 else { return .zero }
+        let leading = subviews[0].sizeThatFits(.unspecified)
+        let trailing = subviews[2].sizeThatFits(.unspecified)
+        let width = proposal.width ?? leading.width + trailing.width + subviews[1].sizeThatFits(.unspecified).width + spacing * 2
+        let titleWidth = Self.titleWidth(in: width, leading: leading.width, trailing: trailing.width, spacing: spacing)
+        let title = subviews[1].sizeThatFits(ProposedViewSize(width: titleWidth, height: proposal.height))
+        return CGSize(width: width, height: max(44, leading.height, title.height, trailing.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let leading = subviews[0].sizeThatFits(.unspecified)
+        let trailing = subviews[2].sizeThatFits(.unspecified)
+        let width = Self.titleWidth(in: bounds.width, leading: leading.width, trailing: trailing.width, spacing: spacing)
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading,
+                          proposal: ProposedViewSize(leading))
+        subviews[1].place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center,
+                          proposal: ProposedViewSize(width: width, height: bounds.height))
+        subviews[2].place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing,
+                          proposal: ProposedViewSize(trailing))
+    }
+
+    static func titleWidth(in width: CGFloat, leading: CGFloat, trailing: CGFloat, spacing: CGFloat) -> CGFloat {
+        max(0, width - 2 * (max(leading, trailing) + spacing))
+    }
+}

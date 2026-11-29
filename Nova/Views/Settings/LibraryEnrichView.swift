@@ -13,10 +13,21 @@ struct LibraryEnrichView: View {
 private struct LibraryEnrichContent: View {
     @EnvironmentObject private var env: AppEnvironment
     @ObservedObject var enricher: LibraryEnricher
+    @ObservedObject private var chatGPT = ChatGPTSession.shared
+    @AppStorage(AISearchService.providerKey) private var providerRaw = AISearchService.provider.rawValue
 
     @State private var fetchImages = true
     @State private var cleanTitles = true
     @State private var useAI = false
+
+    private var aiIsConfigured: Bool {
+        guard !SafeMode.isOn else { return false }
+        switch AIProvider(rawValue: providerRaw) ?? .local {
+        case .chatGPT: return chatGPT.isConnected
+        case .worker: return AISearchService.workerURL != nil
+        case .local: return false
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -42,12 +53,12 @@ private struct LibraryEnrichContent: View {
                                systemImage: "textformat", isOn: $cleanTitles)
 
                     optionCard(title: "Use AI",
-                               subtitle: AISearchService.isConfigured
-                                    ? "Use your AI Worker for smarter title cleanup on tricky filenames."
+                               subtitle: aiIsConfigured
+                                    ? "Use your selected AI provider to suggest cleaner titles for tricky filenames."
                                     : "Set up AI in Settings to enable smarter title cleanup.",
                                systemImage: "sparkles", isOn: $useAI)
-                        .disabled(!AISearchService.isConfigured || !cleanTitles)
-                        .opacity((AISearchService.isConfigured && cleanTitles) ? 1 : 0.5)
+                        .disabled(!aiIsConfigured || !cleanTitles)
+                        .opacity((aiIsConfigured && cleanTitles) ? 1 : 0.5)
 
                     if enricher.isRunning {
                         HStack(spacing: Theme.Spacing.sm) {
@@ -64,7 +75,7 @@ private struct LibraryEnrichContent: View {
                         let options = LibraryEnricher.Options(
                             fetchImages: fetchImages,
                             cleanTitles: cleanTitles,
-                            useAI: useAI && AISearchService.isConfigured)
+                            useAI: useAI && aiIsConfigured)
                         Task { await enricher.enrichLibrary(using: env, options: options) }
                     }
                     .disabled(enricher.isRunning || (!fetchImages && !cleanTitles))

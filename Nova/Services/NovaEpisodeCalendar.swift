@@ -25,6 +25,7 @@ final class NovaEpisodeCalendar: ObservableObject {
     static let shared = NovaEpisodeCalendar()
 
     private let store = EKEventStore()
+    private let ownedEventsKey = "nova.cal.ownedEventIDs.v1"
 
     @Published var authorizationStatus: EKAuthorizationStatus = EKEventStore.authorizationStatus(for: .event)
     @Published var targetCalendarID: String? {
@@ -78,7 +79,7 @@ final class NovaEpisodeCalendar: ObservableObject {
 
     /// Fetches episodes via TMDB and adds future air dates to the calendar.
     /// Only adds episodes that haven't aired yet.
-    func addUpcomingEpisodes(for catalog: CatalogItem, tmdb: TMDBClient) async {
+    func addUpcomingEpisodes(for catalog: CatalogItem, tmdb: TMDBClient, library: LibraryStore) async {
         guard !isAdding else { return }
         authorizationStatus = EKEventStore.authorizationStatus(for: .event)
         lastAddedCount = 0; skippedCount = 0; lastError = nil
@@ -101,7 +102,7 @@ final class NovaEpisodeCalendar: ObservableObject {
 
         for episode in upcoming.prefix(100) {
             if Task.isCancelled { break }
-            do { _ = try addEpisode(episode, for: source); lastAddedCount += 1 }
+            do { _ = try addEpisode(episode, for: source, library: library); lastAddedCount += 1 }
             catch CalendarError.alreadyExists { skippedCount += 1 }
             catch { lastError = error.localizedDescription; break }
         }
@@ -109,7 +110,7 @@ final class NovaEpisodeCalendar: ObservableObject {
 
     /// Adds a single episode to the calendar. Returns the new event.
     @discardableResult
-    func addEpisode(_ episode: EpisodeInfo, for show: CatalogItem) throws -> EKEvent {
+    func addEpisode(_ episode: EpisodeInfo, for show: CatalogItem, library: LibraryStore) throws -> EKEvent {
         guard let airDate = episode.airDate else {
             throw CalendarError.noAirDate
         }
@@ -117,8 +118,12 @@ final class NovaEpisodeCalendar: ObservableObject {
         guard let cal = targetCalendar, cal.allowsContentModifications else { throw CalendarError.noCalendar }
         let event = EKEvent(eventStore: store)
 
-        event.title = "\(show.title) — \(episode.displayTitle)"
-        event.notes = episode.overview
+        let hidden = EpisodeSpoilerPolicy.isHidden(episode, in: show, library: library)
+        event.title = "\(show.title) — \(hidden ? episode.label : episode.displayTitle)"
+        event.notes = hidden ? nil : episode.overview
+        if let tmdb = show.contentID.tmdb {
+            event.url = URL(string: "nova://episode/\(tmdb)/\(episode.season)/\(episode.number)")
+        }
 
         // TMDB supplies a date, not a verified broadcast time. Preserve its UTC day.
         var utc = Calendar(identifier: .gregorian)
@@ -140,12 +145,46 @@ final class NovaEpisodeCalendar: ObservableObject {
             calendars: [cal]
         )
         let existing = store.events(matching: predicate)
-        if existing.contains(where: { $0.title == event.title }) {
+        if let owned = existing.first(where: { $0.url == event.url && event.url != nil }) {
+            if owned.title != event.title || owned.notes != event.notes {
+                owned.title = event.title
+                owned.notes = event.notes
+                try store.save(owned, span: .thisEvent)
+            }
+            throw CalendarError.alreadyExists
+        }
+        if existing.contains(where: { $0.title == event.title || $0.title == "\(show.title) — \(episode.displayTitle)" }) {
+            // Older events have no ownership marker. Leave them untouched.
             throw CalendarError.alreadyExists
         }
 
         try store.save(event, span: .thisEvent)
+        if let id = event.eventIdentifier {
+            var ids = Set(UserDefaults.standard.stringArray(forKey: ownedEventsKey) ?? [])
+            ids.insert(id)
+            UserDefaults.standard.set(Array(ids), forKey: ownedEventsKey)
+        }
         return event
+    }
+
+    func redactOwnedUnwatchedEvents(library: LibraryStore) {
+        authorizationStatus = EKEventStore.authorizationStatus(for: .event)
+        guard ViewingProfileStore.shared.spoilerSafeEpisodes, isAuthorized else { return }
+        for id in UserDefaults.standard.stringArray(forKey: ownedEventsKey) ?? [] {
+            guard let event = store.event(withIdentifier: id),
+                  let url = event.url, url.scheme == "nova", url.host == "episode" else { continue }
+            let parts = url.pathComponents.filter { $0 != "/" }
+            guard parts.count == 3, let tmdb = Int(parts[0]),
+                  let season = Int(parts[1]), let number = Int(parts[2]),
+                  !library.isEpisodeWatched(imdb: nil, tmdb: tmdb, season: season, number: number) else { continue }
+            let show = event.title.components(separatedBy: " — ").first ?? "Series"
+            let safeTitle = "\(show) — " + String(format: "S%02dE%02d", season, number)
+            if event.title != safeTitle || event.notes != nil {
+                event.title = safeTitle
+                event.notes = nil
+                try? store.save(event, span: .thisEvent)
+            }
+        }
     }
 
     enum CalendarError: LocalizedError {
@@ -175,6 +214,7 @@ private extension TMDBClient {
 struct NovaEpisodeCalendarButton: View {
     let catalog: CatalogItem
     let tmdb: TMDBClient
+    @EnvironmentObject private var env: AppEnvironment
 
     @StateObject private var calService = NovaEpisodeCalendar.shared
     @State private var showSheet = false
@@ -217,7 +257,7 @@ struct NovaEpisodeCalendarButton: View {
     }
 
     private func addEpisodes() async {
-        await calService.addUpcomingEpisodes(for: catalog, tmdb: tmdb)
+        await calService.addUpcomingEpisodes(for: catalog, tmdb: tmdb, library: env.library)
         let count = calService.lastAddedCount
         resultMessage = calService.lastError ?? (count == 0
             ? "No upcoming episodes found to add."

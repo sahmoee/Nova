@@ -36,6 +36,8 @@ final class LibraryStore: ObservableObject {
     var allowsWatchEdits: Bool { !libraryNeedsRecovery }
     #endif
     private var collectionsNeedRecovery = false
+    @Published private var homeDismissals: [String: TimeInterval] = [:]
+    private let homeDismissalsKey = "nova.home.upNextDismissals"
 
     // iCloud sync. The library is mirrored to iCloud KVS so favorites, watch
     // progress, and saved items follow the user across iPhone, iPad, and Apple TV.
@@ -66,6 +68,7 @@ final class LibraryStore: ObservableObject {
         dec.dateDecodingStrategy = .iso8601
         self.decoder = dec
 
+        homeDismissals = defaults.dictionary(forKey: homeDismissalsKey) as? [String: TimeInterval] ?? [:]
         load()
         loadCollections()
         startCloudSync()
@@ -111,15 +114,14 @@ final class LibraryStore: ObservableObject {
         guard let data = CloudSync.shared.data(forKey: cloudKey),
               data.count <= LibraryFilePolicy.maximumLibraryBytes,
               var decoded = try? decoder.decode([MediaItem].self, from: data) else { return false }
+        let reconciledPlayback: Bool
         if usesRecordPlayback {
             copyPlayback(from: durableItems, into: &decoded)
+            reconciledPlayback = false
+        } else {
+            reconciledPlayback = !force && mergeNewerPlayback(from: durableItems, into: &decoded)
         }
-        let historyDeletion = CloudSync.shared.deletionDate(.history)
-        for index in decoded.indices where historyDeletion > 0
-            && (decoded[index].lastPlayedDate?.timeIntervalSince1970 ?? 0) <= historyDeletion {
-            decoded[index].lastPlayedPosition = 0
-            decoded[index].lastPlayedDate = nil
-        }
+        applyCloudHistoryCutoff(to: &decoded)
 
         let cloudRev = CloudSync.shared.double(forKey: cloudRevisionKey) ?? 0
         let localRev = defaults.double(forKey: cloudRevisionKey)
@@ -127,7 +129,11 @@ final class LibraryStore: ObservableObject {
         // FIX: the "actually differs" half was never enforced, so every KVS
         // notification republished the whole library (invalidating all observing
         // views) and rewrote the local file even when nothing changed.
-        guard cloudRev.isFinite, cloudRev >= 0, (force || cloudRev >= localRev), (decoded != items || force) else { return false }
+        guard cloudRev.isFinite, cloudRev >= 0, (force || cloudRev >= localRev) else { return false }
+        guard decoded != items || force else {
+            if reconciledPlayback { pushToCloud() }
+            return false
+        }
         // Publish a remote snapshot only after it is durable locally. Cancel the
         // pending local echo before accepting its revision.
         do {
@@ -146,6 +152,7 @@ final class LibraryStore: ObservableObject {
         durableItems = decoded
         defaults.set(cloudRev, forKey: cloudRevisionKey)
         applyingRemoteChange = false
+        if reconciledPlayback { pushToCloud() }
         libraryDidReceiveCloud?()
         SpotlightIndexer.reindex(items)
         writeWidgetSnapshot()
@@ -168,13 +175,25 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    private func pushToCloudNow() {
+    private func pushToCloudNow(replacingPlayback: Bool = false) {
         guard !usesRecordLibrary, !applyingRemoteChange, !libraryNeedsRecovery, !CloudSync.shared.isPaused(.history) else { return }
         var mirror = items
+        let legacy = CloudSync.shared.data(forKey: cloudKey)
+            .flatMap { $0.count <= LibraryFilePolicy.maximumLibraryBytes
+                ? try? decoder.decode([MediaItem].self, from: $0) : nil } ?? []
         if usesRecordPlayback {
-            let legacy = CloudSync.shared.data(forKey: cloudKey)
-                .flatMap { try? decoder.decode([MediaItem].self, from: $0) } ?? []
             copyPlayback(from: legacy, into: &mirror)
+        } else if !replacingPlayback, mergeNewerPlayback(from: legacy, into: &mirror) {
+            // A checkpoint may have landed remotely before we received its KVS notification.
+            applyCloudHistoryCutoff(to: &mirror)
+            if mirror != items {
+                items = mirror
+                guard persistLocalOnly(notifyPlayback: false) else {
+                    items = durableItems
+                    return
+                }
+                writeWidgetSnapshot()
+            }
         }
         guard let data = try? encoder.encode(mirror) else { return }
         // Skip if the payload exceeds iCloud KVS's per-value limit (~1MB); the local
@@ -183,7 +202,11 @@ final class LibraryStore: ObservableObject {
             NovaLog.sync.error("Library too large to sync to iCloud (\(data.count) bytes)")
             return
         }
-        let rev = Date().timeIntervalSince1970
+        let knownRevisions = [defaults.double(forKey: cloudRevisionKey),
+                              CloudSync.shared.double(forKey: cloudRevisionKey) ?? 0]
+        let latestKnown = knownRevisions.filter { $0.isFinite && $0 >= 0 }.max() ?? 0
+        let rev = max(Date().timeIntervalSince1970, latestKnown.nextUp)
+        guard rev.isFinite else { return }
         defaults.set(rev, forKey: cloudRevisionKey)
         CloudSync.shared.setData(data, forKey: cloudKey)
         CloudSync.shared.setDouble(rev, forKey: cloudRevisionKey)
@@ -196,7 +219,37 @@ final class LibraryStore: ObservableObject {
             let saved = playback[destination[index].contentKey]
             destination[index].lastPlayedPosition = saved?.lastPlayedPosition ?? 0
             destination[index].lastPlayedDate = saved?.lastPlayedDate
+            destination[index].playbackRevision = saved?.playbackRevision
             if let duration = saved?.duration { destination[index].duration = duration }
+        }
+    }
+
+    /// Keep snapshot membership/metadata and reconcile only existing titles by watch-state revision.
+    private func mergeNewerPlayback(from source: [MediaItem], into target: inout [MediaItem]) -> Bool {
+        let byKey = Dictionary(source.map { ($0.contentKey, $0) }, uniquingKeysWith: {
+            $0.playbackFreshness >= $1.playbackFreshness ? $0 : $1
+        })
+        let cutoff = CloudSync.shared.deletionDate(.history)
+        var changed = false
+        for index in target.indices {
+            guard let saved = byKey[target[index].contentKey],
+                  saved.playbackFreshness > max(cutoff, target[index].playbackFreshness) else { continue }
+            target[index].lastPlayedPosition = saved.lastPlayedPosition
+            target[index].lastPlayedDate = saved.lastPlayedDate
+            target[index].playbackRevision = saved.playbackRevision
+            if let duration = saved.duration { target[index].duration = duration }
+            changed = true
+        }
+        return changed
+    }
+
+    private func applyCloudHistoryCutoff(to rows: inout [MediaItem]) {
+        let cutoff = CloudSync.shared.deletionDate(.history)
+        guard cutoff > 0 else { return }
+        for index in rows.indices where rows[index].playbackFreshness <= cutoff {
+            rows[index].lastPlayedPosition = 0
+            rows[index].lastPlayedDate = nil
+            rows[index].playbackRevision = nil
         }
     }
 
@@ -374,7 +427,7 @@ final class LibraryStore: ObservableObject {
 
     /// Builds and stores the compact snapshot the iOS widget reads from the shared
     /// App Group container, and asks WidgetKit to refresh.
-    private func writeWidgetSnapshot() {
+    func writeWidgetSnapshot() {
         #if !os(macOS)
         func entry(_ item: MediaItem) -> WidgetEntry {
             let isShow = item.contentID?.type == .series
@@ -402,8 +455,22 @@ final class LibraryStore: ObservableObject {
             recentlyAdded: recentlyAdded.prefix(8).map(entry),
             updated: Date()
         )
+        #if os(tvOS)
+        guard let optedInProfile = UserDefaults.standard.string(forKey: TopShelfPolicy.optInKey),
+              !optedInProfile.isEmpty else { TopShelfStorage.publish(nil); return }
+        let profiles = ViewingProfileStore.shared
+        if TopShelfPolicy.canPublish(optedIn: optedInProfile == profiles.activeProfile.id.uuidString,
+                                     guest: SettingsStore.isGuestModeOnThisTV,
+                                     profileCount: profiles.profiles.count,
+                                     kids: profiles.profiles.first?.isKidsProfile != false) {
+            TopShelfStorage.publish(snapshot)
+        } else {
+            TopShelfStorage.disable()
+        }
+        #else
         WidgetShared.write(snapshot)
         WidgetRefresher.reload()
+        #endif
         #endif
     }
 
@@ -413,10 +480,22 @@ final class LibraryStore: ObservableObject {
     private func persistLocalOnly(notifyPlayback: Bool = true) -> Bool {
         do {
             guard !libraryNeedsRecovery else { throw LibraryFilePolicy.Failure.recoveryRequired }
-            let data = try encoder.encode(items)
-            try LibraryFilePolicy.write(data, to: fileURL, maximumBytes: LibraryFilePolicy.maximumLibraryBytes)
             let previous = durableItems
-            durableItems = items
+            var candidate = items
+            if notifyPlayback {
+                let oldByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let now = Date().timeIntervalSince1970
+                for index in candidate.indices {
+                    guard let old = oldByID[candidate[index].id],
+                          old.lastPlayedDate != candidate[index].lastPlayedDate
+                            || old.lastPlayedPosition != candidate[index].lastPlayedPosition else { continue }
+                    candidate[index].playbackRevision = max(now, old.playbackFreshness.nextUp)
+                }
+            }
+            let data = try encoder.encode(candidate)
+            try LibraryFilePolicy.write(data, to: fileURL, maximumBytes: LibraryFilePolicy.maximumLibraryBytes)
+            if candidate != items { items = candidate }
+            durableItems = candidate
             if notifyPlayback {
                 notifyPlaybackChanges(since: previous)
                 libraryRecordsDidPersist?()
@@ -459,6 +538,7 @@ final class LibraryStore: ObservableObject {
             copy.alternateSources = []
             copy.lastPlayedDate = nil
             copy.lastPlayedPosition = 0
+            copy.playbackRevision = nil
             copy.duration = nil
             copy.legalAccessConfirmed = false
             return copy
@@ -631,7 +711,7 @@ final class LibraryStore: ObservableObject {
     }
 
     private func merge(_ item: MediaItem) {
-        if let idx = items.firstIndex(where: { $0.contentKey == item.contentKey }) {
+        if let idx = items.firstIndex(where: { LibraryMutationPolicy.safeMergeKey($0) == LibraryMutationPolicy.safeMergeKey(item) }) {
             let updated = LibraryMutationPolicy.merged(item, preserving: items[idx])
             if updated != items[idx] { items[idx] = updated }
         } else {
@@ -811,6 +891,8 @@ final class LibraryStore: ObservableObject {
             items = []
             collections = []
             queueIDs = []
+            homeDismissals = [:]
+            defaults.removeObject(forKey: homeDismissalsKey)
             var saved = persistLocalOnly(notifyPlayback: false)
             do { try encoder.encode(collections).write(to: collectionsURL, options: .atomic) }
             catch { saved = false; lastPersistenceError = error.localizedDescription }
@@ -824,7 +906,10 @@ final class LibraryStore: ObservableObject {
             for index in items.indices {
                 items[index].lastPlayedPosition = 0
                 items[index].lastPlayedDate = nil
+                items[index].playbackRevision = nil
             }
+            homeDismissals = [:]
+            defaults.removeObject(forKey: homeDismissalsKey)
             if !persistLocalOnly(notifyPlayback: false) { cloud.retryDeletion(.history, consumer: ".library") }
             writeWidgetSnapshot()
         }
@@ -834,7 +919,7 @@ final class LibraryStore: ObservableObject {
         guard persistLocalOnly() else { return }
         CloudSync.shared.resumeSync(.library)
         CloudSync.shared.resumeSync(.history)
-        pushToCloudNow()
+        pushToCloudNow(replacingPlayback: true)
         persistCollections()
         persistQueue()
     }
@@ -864,6 +949,7 @@ final class LibraryStore: ObservableObject {
         for index in shared.indices {
             shared[index].lastPlayedPosition = 0
             shared[index].lastPlayedDate = nil
+            shared[index].playbackRevision = nil
         }
         if let redacted = try? encoder.encode(shared) {
             CloudSync.shared.replaceMirrorAfterDeletion(redacted, forKey: cloudKey)
@@ -994,21 +1080,49 @@ final class LibraryStore: ObservableObject {
 
     /// Adds an item to the end of the queue (no duplicates).
     func addToQueue(_ item: MediaItem) {
+        showOnHomeAgain([item.contentKey])
         guard !queueIDs.contains(item.id) else { return }
         queueIDs.append(item.id)
         persistQueue()
     }
 
     func removeFromQueue(_ item: MediaItem) {
-        guard queueIDs.contains(item.id) else { return }
-        queueIDs.removeAll { $0 == item.id }
+        removeFromQueue(ids: [item.id])
+    }
+
+    /// Resolve edit-list offsets against the rendered rows first, then perform one mutation.
+    func removeFromQueue(ids: Set<UUID>) {
+        guard queueIDs.contains(where: ids.contains) else { return }
+        queueIDs.removeAll(where: ids.contains)
         persistQueue()
+    }
+
+    /// Dismiss the combined Home row without deleting the resume point or watch history.
+    /// A later checkpoint or explicitly adding it back to the queue shows it again.
+    func dismissFromHomeUpNext(_ item: MediaItem) {
+        homeDismissals[item.contentKey] = max(Date().timeIntervalSince1970, item.playbackFreshness)
+        defaults.set(homeDismissals, forKey: homeDismissalsKey)
+        removeFromQueue(item)
+    }
+
+    func isDismissedFromHomeUpNext(_ item: MediaItem) -> Bool {
+        guard let dismissedAt = homeDismissals[item.contentKey] else { return false }
+        return item.playbackFreshness <= dismissedAt
+    }
+
+    private func showOnHomeAgain(_ keys: [String]) {
+        var changed = false
+        for key in keys {
+            if homeDismissals.removeValue(forKey: key) != nil { changed = true }
+        }
+        if changed { defaults.set(homeDismissals, forKey: homeDismissalsKey) }
     }
 
     /// Adds many items at once, keeping their order and skipping ones already queued.
     func addToQueue(ids: [UUID]) {
-        let known = Set(items.map(\.id))
-        let additions = ids.filter { known.contains($0) && !queueIDs.contains($0) }
+        let known = Dictionary(items.map { ($0.id, $0.contentKey) }, uniquingKeysWith: { first, _ in first })
+        showOnHomeAgain(ids.compactMap { known[$0] })
+        let additions = ids.filter { known[$0] != nil && !queueIDs.contains($0) }
         guard !additions.isEmpty else { return }
         queueIDs = LibraryMutationPolicy.unique(queueIDs + additions)
         persistQueue()
@@ -1030,7 +1144,20 @@ final class LibraryStore: ObservableObject {
 
     /// The exact queued library rows in order (no series collapsing), for management UI.
     var queuedEntries: [MediaItem] {
-        queueIDs.compactMap { id in items.first { $0.id == id } }
+        LibraryMutationPolicy.orderedValues(keys: queueIDs, values: items, key: \.id)
+    }
+
+    /// Reorder the displayed IDs in their occupied slots. Unresolved IDs are preserved;
+    /// a stale gesture must not move a different title after a sync refresh.
+    func moveQueueRows(_ displayedIDs: [UUID], from source: IndexSet, to destination: Int) {
+        let visibleIDs = Set(displayedIDs)
+        guard visibleIDs.count == displayedIDs.count,
+              queueIDs.filter(visibleIDs.contains) == displayedIDs,
+              let order = LibraryMutationPolicy.moving(displayedIDs, from: source, to: destination),
+              order != displayedIDs else { return }
+        var next = order.makeIterator()
+        queueIDs = queueIDs.map { visibleIDs.contains($0) ? (next.next() ?? $0) : $0 }
+        persistQueue()
     }
 
     /// Reorders the queue (list-style move).
@@ -1090,8 +1217,7 @@ extension LibraryStore {
             .sorted { $0.title.lowercased() < $1.title.lowercased() }
     }
 
-    /// A loose identity key for duplicate matching: prefer a shared imdb/tmdb id,
-    /// otherwise normalized title + year.
+    /// A stable identity key for duplicate review; title/year guesses are excluded.
     private func duplicateKey(for item: MediaItem) -> String {
         LibraryMutationPolicy.duplicateKey(item)
     }
@@ -1198,9 +1324,7 @@ extension LibraryStore {
         var result: [MediaItem] = []
         for item in input {
             if item.isSeries {
-                let showKey = item.seriesTitle?.lowercased()
-                    ?? item.contentID?.stableKey
-                    ?? item.title.lowercased()
+                let showKey = LibraryMutationPolicy.visibleIdentity(item)
                 if let slot = showSlots[showKey] {
                     if prefersAsSeriesRepresentative(item, over: result[slot]) {
                         result[slot] = item

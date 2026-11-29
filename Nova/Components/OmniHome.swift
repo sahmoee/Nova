@@ -28,7 +28,7 @@ struct OmniHeroView: View {
 
     @EnvironmentObject private var env: AppEnvironment
     @EnvironmentObject private var library: LibraryStore
-    @AppStorage(OmniLayoutKey.heroAutoAdvance) private var autoAdvance = true
+    @StateObject private var profiles = ViewingProfileStore.shared
     @AppStorage(OmniLayoutKey.showHeroLogo) private var showLogo = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -36,6 +36,9 @@ struct OmniHeroView: View {
     @FocusState private var focusedAction: HeroAction?
     @State private var index = 0
     @State private var logos: [String: URL] = [:]
+    private var artworkMotionReduced: Bool {
+        HomeArtworkMotionPolicy.reduced(system: reduceMotion, preferences: profiles.preferences)
+    }
 
     private enum HeroAction: Hashable { case play, info, add }
 
@@ -48,23 +51,28 @@ struct OmniHeroView: View {
     private var shown: CatalogItem? { collapsed ? (previewItem ?? featured) : featured }
 
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            if let shown {
-                backdrop(for: shown)
-                copy(for: shown)
-                    .padding(.leading, OmniStyle.edge)
-                    .padding(.trailing, OmniStyle.edge)
-                    .padding(.bottom, collapsed ? 28 : bottomInset)
+        GeometryReader { geometry in
+            ZStack(alignment: .bottomLeading) {
+                if let shown {
+                    backdrop(for: shown)
+                    copy(for: shown)
+                        .frame(width: min(copyWidth, max(0, geometry.size.width - 2 * OmniStyle.edge)), alignment: .leading)
+                        .padding(.horizontal, OmniStyle.edge)
+                        .padding(.bottom, collapsed ? 28 : bottomInset)
+                } else {
+                    placeholder
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .bottomLeading)
+            .overlay(alignment: .bottomTrailing) {
                 if !collapsed && items.count > 1 { indicators }
-            } else {
-                placeholder
             }
         }
         .frame(height: height)
         .frame(maxWidth: .infinity)
         .clipped()
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: shown?.id)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: collapsed)
+        .animation(artworkMotionReduced ? nil : .easeInOut(duration: 0.35), value: shown?.id)
+        .animation(artworkMotionReduced ? nil : .easeInOut(duration: 0.3), value: collapsed)
         .task(id: shown?.id) { await loadLogo(for: shown) }
         .task(id: rotationKey) { await rotate() }
         .onChange(of: items.map(\.id)) { _, _ in index = 0 }
@@ -82,15 +90,19 @@ struct OmniHeroView: View {
 
     private func backdrop(for item: CatalogItem) -> some View {
         ZStack {
-            CachedAsyncImage(url: item.backdropURL ?? item.posterURL, maxPixel: 1920) { image in
-                image.resizable().aspectRatio(contentMode: .fill)
-            } placeholder: {
-                Theme.Colors.backgroundElevated
+            // Artwork must fill the proposed viewport without contributing its
+            // intrinsic width to the hero or the overlaid screen toolbar.
+            GeometryReader { geometry in
+                CachedAsyncImage(url: item.backdropURL ?? item.posterURL, maxPixel: 1920) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    Theme.Colors.backgroundElevated
+                }
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .clipped()
+                .id(item.id)
+                .transition(.opacity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            .id(item.id)
-            .transition(.opacity)
 
             // Left and bottom scrims keep copy readable without tinting the art.
             LinearGradient(colors: [.black.opacity(0.85), .black.opacity(0.35), .clear],
@@ -106,7 +118,7 @@ struct OmniHeroView: View {
     // MARK: Copy
 
     private func copy(for item: CatalogItem) -> some View {
-        VStack(alignment: .leading, spacing: collapsed ? 10 : 16) {
+        VStack(alignment: .leading, spacing: collapsed || PlatformCapabilities.platform == .mac ? 10 : 16) {
             titleArt(for: item)
             Text(metadata(for: item))
                 .font(.appFont(metaSize, weight: .semibold))
@@ -116,7 +128,7 @@ struct OmniHeroView: View {
                 Text(overview)
                     .font(.appFont(metaSize))
                     .foregroundStyle(.white.opacity(0.82))
-                    .lineLimit(3)
+                    .lineLimit(PlatformCapabilities.platform == .mac ? 2 : 3)
                     .frame(maxWidth: copyWidth, alignment: .leading)
             }
             if collapsed {
@@ -196,10 +208,13 @@ struct OmniHeroView: View {
                     .frame(width: i == index ? 22 : 8, height: 8)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.trailing, OmniStyle.edge)
+        #if os(macOS)
+        .padding(.bottom, 8)
+        #else
         .padding(.bottom, bottomInset)
-        .animation(.easeOut(duration: 0.2), value: index)
+        #endif
+        .animation(artworkMotionReduced ? nil : .easeOut(duration: 0.2), value: index)
         .accessibilityHidden(true)
     }
 
@@ -235,11 +250,12 @@ struct OmniHeroView: View {
         logos[item.id] = url
     }
 
-    private struct RotationKey: Hashable { let ids: [String]; let index: Int; let canRotate: Bool }
+    private struct RotationKey: Hashable { let ids: [String]; let index: Int; let profileID: UUID; let canRotate: Bool }
 
     private var rotationKey: RotationKey {
-        RotationKey(ids: items.map(\.id), index: index,
-                    canRotate: autoAdvance && isActive && !collapsed && !reduceMotion && !voiceOver
+        RotationKey(ids: items.map(\.id), index: index, profileID: profiles.activeProfileID,
+                    canRotate: HomeArtworkMotionPolicy.rotates(system: reduceMotion, preferences: profiles.preferences)
+                        && isActive && !collapsed && !voiceOver
                         && focusedAction == nil && scenePhase == .active)
     }
 
@@ -271,6 +287,14 @@ struct OmniHeroView: View {
     private var logoWidth: CGFloat { collapsed ? 420 : 640 }
     private var logoHeight: CGFloat { collapsed ? 120 : 220 }
     private let bottomInset: CGFloat = 70
+    #elseif os(macOS)
+    private let titleSize: CGFloat = 40
+    private let metaSize: CGFloat = 15
+    private let buttonSize: CGFloat = 15
+    private let copyWidth: CGFloat = 560
+    private let logoWidth: CGFloat = 340
+    private let logoHeight: CGFloat = 96
+    private let bottomInset: CGFloat = 24
     #else
     private var titleSize: CGFloat { Theme.isPad ? 52 : 36 }
     private var metaSize: CGFloat { Theme.isPad ? 17 : 14 }
@@ -368,17 +392,20 @@ struct OmniContinueWatchingRow: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: OmniStyle.cardSpacing) {
                         ForEach(items) { item in
+                            let trackerOnly = item.playbackURL.scheme == "nova-tracker"
                             Button { onPlay(item) } label: { card(item) }
                                 .buttonStyle(OmniCardButtonStyle())
                                 .onFocusChange { if $0 { onFocusCard?() } }
                                 .accessibilityIdentifier("home.continue-watching.\(item.id.uuidString)")
                                 .contextMenu {
                                     Button { onPlay(item) } label: {
-                                        Label(item.hasResumePoint ? "Resume" : "Play", systemImage: "play.fill")
+                                        Label(trackerOnly ? "Choose Source" : (item.hasResumePoint ? "Resume" : "Play"), systemImage: "play.fill")
                                     }
-                                    Button { onRestart(item) } label: { Label("Start Over", systemImage: "gobackward") }
-                                    Button(role: .destructive) { onRemove(item) } label: {
-                                        Label("Remove from Continue Watching", systemImage: "xmark.circle")
+                                    if !trackerOnly {
+                                        Button { onRestart(item) } label: { Label("Start Over", systemImage: "gobackward") }
+                                        Button(role: .destructive) { onRemove(item) } label: {
+                                            Label("Remove from Home", systemImage: "xmark.circle")
+                                        }
                                     }
                                 }
                         }
@@ -434,13 +461,16 @@ struct OmniContinueWatchingRow: View {
                         .foregroundStyle(.white.opacity(0.6))
                         .lineLimit(1)
                 }
+                Text(item.playbackURL.scheme == "nova-tracker" ? "Nova Tracker · choose a source" : "Library · may include iCloud")
+                    .font(.appFont(titleSize * 0.7))
+                    .foregroundStyle(.white.opacity(0.6))
             }
             .frame(width: width, alignment: .leading)
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([item.displayTitle, remaining(item)].compactMap { $0 }.joined(separator: ", "))
-        .accessibilityHint("Plays from where you left off")
+        .accessibilityHint(item.playbackURL.scheme == "nova-tracker" ? "Opens title to choose a source" : "Plays from where you left off")
     }
 
     private func caption(_ item: MediaItem) -> String? {

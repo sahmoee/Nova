@@ -132,7 +132,7 @@ struct TVPlayerSettingsPanel: View {
 struct TVSourcesSettingsPanel: View {
     @EnvironmentObject private var env: AppEnvironment
     @EnvironmentObject private var settings: SettingsStore
-    @StateObject private var smbShares = SMBSharesModel()
+    @ObservedObject private var smbShares = SMBSharesModel.shared
 
     var body: some View {
         TVSettingsPanel(title: "Sources") {
@@ -236,7 +236,7 @@ struct TVLibrarySettingsPanel: View {
             .buttonStyle(TVReferenceButtonStyle())
 
             NavigationLink { TVSearchSettingsPanel() } label: {
-                TVSettingLabel(title: "Search & Browse", detail: "Layout and search behavior", icon: "magnifyingglass")
+                TVSettingLabel(title: "Browse Layout", detail: "Select how browse results are arranged", icon: "square.grid.2x2")
             }
             .buttonStyle(TVReferenceButtonStyle())
 
@@ -288,42 +288,36 @@ struct TVCacheSettingsPanel: View {
 }
 
 struct TVSearchSettingsPanel: View {
-    @EnvironmentObject private var settings: SettingsStore
     var body: some View {
-        TVSettingsPanel(title: "Search") {
+        TVSettingsPanel(title: "Browse Layout") {
             AppearanceSettingsContent()
-            if !settings.guestMode {
-                NavigationLink { AISearchSettingsView() } label: {
-                    TVSettingLabel(title: "AI Search", detail: "Provider, search behavior, and privacy", icon: "sparkles")
-                }.buttonStyle(TVReferenceButtonStyle())
-            }
         }
     }
 }
 
 struct TVInterfaceSettingsPanel: View {
     var body: some View {
-        TVSettingsPanel(title: "Experience") {
-            AppearanceSettingsContent()
-            NavigationLink { SettingsScreen(title: "Accessibility") { AccessibilitySettingsContent() } } label: {
-                TVSettingLabel(title: "Accessibility", detail: "Motion and display preferences", icon: "accessibility")
-            }.buttonStyle(TVReferenceButtonStyle())
-            NavigationLink { SettingsScreen(title: "Home & Profiles") { ExperienceSettingsContent() } } label: {
-                TVSettingLabel(title: "Home & Profiles", detail: "Shelves, profiles, and artwork motion", icon: "house")
-            }.buttonStyle(TVReferenceButtonStyle())
+        TVSettingsPanel(title: "Home & Profiles") {
+            ExperienceSettingsContent()
         }
     }
 }
 
-struct TVDataSettingsPanel: View {
+struct TVBackupSettingsPanel<Backup: View>: View {
     @ObservedObject var addonStore: AddonStore
     @EnvironmentObject private var settings: SettingsStore
+    @ViewBuilder var backup: Backup
 
     var body: some View {
-        TVSettingsPanel(title: "Data & Privacy") {
+        TVSettingsPanel(title: "Sync & Backup") {
             if !settings.guestMode {
+                NavigationLink { backup } label: {
+                    TVSettingLabel(title: "Back Up, Share or Restore", detail: "Use iCloud or enter a setup code", icon: "icloud.and.arrow.up")
+                }
+                .buttonStyle(TVReferenceButtonStyle())
+
                 NavigationLink { TVCloudSettingsPanel(addonStore: addonStore) } label: {
-                    TVSettingLabel(title: "iCloud", detail: "Preferences, watch history, library, and add-ons", icon: "icloud")
+                    TVSettingLabel(title: "iCloud Sync Controls", detail: "Preferences, watch history, library, and add-ons", icon: "icloud")
                 }
                 .buttonStyle(TVReferenceButtonStyle())
 
@@ -332,7 +326,13 @@ struct TVDataSettingsPanel: View {
                 }
                 .buttonStyle(TVReferenceButtonStyle())
             }
+        }
+    }
+}
 
+struct TVDataSettingsPanel: View {
+    var body: some View {
+        TVSettingsPanel(title: "Privacy & Support") {
             NavigationLink { SettingsScreen(title: "Advanced") { AdvancedSettingsContent() } } label: {
                 TVSettingLabel(title: "Advanced", detail: "Guest Mode and maintenance", icon: "gearshape.2")
             }

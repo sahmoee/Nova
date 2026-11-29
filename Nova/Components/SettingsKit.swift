@@ -2,10 +2,8 @@
 //  SettingsKit.swift
 //  Nova
 //
-//  Reusable building blocks for cinematic, Apple TV-style settings screens:
-//  monochrome symbol wells, floating grouped cards, and consistent
-//  navigation / toggle / picker rows. Shared by the settings directory and every
-//  category screen so the look stays identical across iOS, iPadOS, and tvOS.
+//  Shared settings surfaces and controls. Focus and type are adapted
+//  for touch, pointer, and the Apple TV remote.
 //
 
 import SwiftUI
@@ -16,28 +14,40 @@ import SwiftUI
 /// scales everything up for the 10-foot living-room layout.
 enum SettingsMetrics {
     #if os(tvOS)
-    static let title: CGFloat = 31
-    static let detail: CGFloat = 27
-    static let header: CGFloat = 22
+    static let title: CGFloat = 28
+    static let detail: CGFloat = 23
+    static let header: CGFloat = 23
     static let symbol: CGFloat = 26
     static let tile: CGFloat = 54
     static let tileRadius: CGFloat = 13
     static let chevron: CGFloat = 22
     static let rowVPad: CGFloat = 16
     static let rowSpacing: CGFloat = 18
-    static let groupRadius: CGFloat = 22
+    static let groupRadius: CGFloat = 18
     static let dividerInset: CGFloat = 86
+    #elseif os(macOS)
+    static let title: CGFloat = 15
+    static let detail: CGFloat = 14
+    static let header: CGFloat = 14
+    static let symbol: CGFloat = 14
+    static let tile: CGFloat = 28
+    static let tileRadius: CGFloat = 8
+    static let chevron: CGFloat = 12
+    static let rowVPad: CGFloat = 9
+    static let rowSpacing: CGFloat = 12
+    static let groupRadius: CGFloat = 14
+    static let dividerInset: CGFloat = 54
     #else
     static let title: CGFloat = 17
-    static let detail: CGFloat = 16
-    static let header: CGFloat = 13
+    static let detail: CGFloat = 15
+    static let header: CGFloat = 15
     static let symbol: CGFloat = 15
     static let tile: CGFloat = 30
     static let tileRadius: CGFloat = 10
     static let chevron: CGFloat = 14
     static let rowVPad: CGFloat = 11
     static let rowSpacing: CGFloat = 12
-    static let groupRadius: CGFloat = 22
+    static let groupRadius: CGFloat = 16
     static let dividerInset: CGFloat = 58
     #endif
 }
@@ -45,7 +55,7 @@ enum SettingsMetrics {
 enum SettingsStyle {
     /// The elevated gray each grouped card sits on (iOS Settings cell color over black).
     static let groupBackground = Theme.Colors.card
-    static let divider = Color.white.opacity(0.08)
+    static let divider = Color.primary.opacity(0.12)
 }
 
 // MARK: - Icon tile
@@ -54,16 +64,14 @@ enum SettingsStyle {
 struct SettingsIconTile: View {
     let systemImage: String
     let color: Color
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
         Image(systemName: systemImage)
             .font(.appFont(SettingsMetrics.symbol, weight: .semibold))
-            .foregroundStyle(colorScheme == .light ? Color.primary : Theme.Colors.accent)
+            .foregroundStyle(.primary)
             .frame(width: SettingsMetrics.tile, height: SettingsMetrics.tile)
-            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: SettingsMetrics.tileRadius, style: .continuous))
+            .background(color.opacity(0.17), in: RoundedRectangle(cornerRadius: SettingsMetrics.tileRadius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: SettingsMetrics.tileRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                .strokeBorder(.primary.opacity(0.10), lineWidth: 1))
             .accessibilityHidden(true)
     }
 }
@@ -77,23 +85,25 @@ struct SettingsGroup: View {
     var header: String? = nil
     var footer: String? = nil
     let rows: [AnyView]
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsMetrics.rowSpacing * 0.6) {
             if let header, !header.isEmpty {
-                Text(header.uppercased())
+                Text(header)
                     .font(.appFont(SettingsMetrics.header, weight: .semibold))
-                    .foregroundStyle(Theme.Colors.textTertiary)
-                    .padding(.leading, SettingsMetrics.rowSpacing + 4)
+                    .foregroundStyle(.primary)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.leading, 2)
             }
             VStack(spacing: 0) {
                 ForEach(rows.indices, id: \.self) { i in
                     rows[i]
                     if i != rows.indices.last {
                         Rectangle()
-                            .fill(SettingsStyle.divider)
-                            .frame(height: 0.5)
+                            .fill(contrast == .increased ? Color.primary.opacity(0.34) : SettingsStyle.divider)
+                            .frame(height: contrast == .increased ? 1 : 0.5)
+                            .accessibilityHidden(true)
                             .padding(.leading, SettingsMetrics.dividerInset)
                     }
                 }
@@ -101,13 +111,18 @@ struct SettingsGroup: View {
             .background(SettingsStyle.groupBackground,
                         in: RoundedRectangle(cornerRadius: SettingsMetrics.groupRadius, style: .continuous))
             #if !os(tvOS)
+            .overlay {
+                RoundedRectangle(cornerRadius: SettingsMetrics.groupRadius, style: .continuous)
+                    .strokeBorder(.primary.opacity(contrast == .increased ? 0.40 : 0.10))
+                    .allowsHitTesting(false)
+            }
             .clipShape(RoundedRectangle(cornerRadius: SettingsMetrics.groupRadius, style: .continuous))
             #endif
             if let footer, !footer.isEmpty {
                 Text(footer)
                     .font(.appFont(SettingsMetrics.header))
-                    .foregroundStyle(Theme.Colors.textTertiary)
-                    .padding(.horizontal, SettingsMetrics.rowSpacing + 2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 2)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -155,7 +170,7 @@ struct SettingsRow: View {
 
     private var titleLabel: some View {
         Text(title)
-            .font(.appFont(SettingsMetrics.title))
+            .font(.appFont(SettingsMetrics.title, weight: .medium))
             .foregroundStyle(tint ?? Theme.Colors.textPrimary)
             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             .fixedSize(horizontal: false, vertical: true)
@@ -205,6 +220,9 @@ struct SettingsToggleRow: View {
             }
             .tint(Theme.Colors.accent)
         }
+        #if os(macOS)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        #endif
         .padding(.horizontal, SettingsMetrics.rowSpacing + 2)
         .padding(.vertical, SettingsMetrics.rowVPad * 0.7)
         .accessibilityElement(children: .combine)
@@ -272,7 +290,7 @@ struct SettingsRowButtonStyle: ButtonStyle {
                 .background(Color.primary.opacity(enabled ? (configuration.isPressed ? 0.14 : hovering ? 0.07 : 0) : 0))
                 .contentShape(Rectangle())
                 .opacity(enabled ? 1 : 0.45)
-                #if os(iOS)
+                #if os(iOS) || os(macOS)
                 .onHover { hovering = $0 }
                 #endif
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)

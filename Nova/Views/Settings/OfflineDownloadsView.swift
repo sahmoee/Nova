@@ -265,6 +265,9 @@ private struct OfflineDownloadsContent: View {
     }
 
     private func detail(_ download: OfflineDownload) -> String {
+        if download.state == .complete && manager.playbackItem(for: download) == nil {
+            return "Saved file is missing or invalid · not ready offline"
+        }
         if let error = download.errorMessage { return error }
         var parts = [download.state.rawValue.capitalized, format(download.receivedBytes)]
         if let expected = download.expectedBytes { parts[1] += " of \(format(expected))" }

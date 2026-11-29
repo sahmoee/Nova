@@ -263,13 +263,13 @@ struct AccessibilitySettingsContent: View {
             ])
             SettingsGroup(footer: "Adjusts Nova's text. Turn on Respect System Text Size to also follow your device's Display & Text Size setting. Changes apply as you move between screens.",
                           rows: [AnyView(textSizeRow)])
-            #else
+            #elseif os(tvOS)
             SettingsGroup(rows: [
                 AnyView(SettingsNote("Text size follows the living-room layout on Apple TV. Adjust text size on iPhone or iPad in Settings ▸ Accessibility.",
                                      tint: Theme.Colors.textSecondary)),
             ])
             #endif
-            SettingsGroup(header: "System Appearance", footer: "Nova follows these device accessibility settings. Change them in the device’s Settings → Accessibility.", rows: [
+            SettingsGroup(header: "System Appearance", footer: "Nova follows your device’s accessibility settings.", rows: [
                 AnyView(SettingsRow(icon: "figure.walk", color: Theme.Colors.iconSilver, title: "Reduce Motion", detail: reduceMotion ? "On" : "Off", showsChevron: false)),
                 AnyView(SettingsRow(icon: "square.on.square", color: Theme.Colors.iconSilver, title: "Reduce Transparency", detail: reduceTransparency ? "On" : "Off", showsChevron: false)),
                 AnyView(SettingsRow(icon: "circle.lefthalf.filled", color: Theme.Colors.iconSilver, title: "Contrast", detail: contrast == .increased ? "Increased" : "Standard", showsChevron: false)),
@@ -313,6 +313,11 @@ struct AccessibilitySettingsContent: View {
 
 struct ExperienceSettingsContent: View {
     @StateObject private var profiles = ViewingProfileStore.shared
+    @EnvironmentObject private var env: AppEnvironment
+    #if os(tvOS)
+    @EnvironmentObject private var settings: SettingsStore
+    @AppStorage(TopShelfPolicy.optInKey) private var topShelfOptedInProfile = ""
+    #endif
 
     private func experienceBinding(_ keyPath: WritableKeyPath<AppleTVExperiencePreferences, Bool>) -> Binding<Bool> {
         Binding(
@@ -353,11 +358,36 @@ struct ExperienceSettingsContent: View {
                 ),
             ])
             SettingsGroup(header: "Home", rows: homeRows)
+            #if os(tvOS)
+            if !settings.guestMode && profiles.profiles.count == 1 && !profiles.activeProfile.isKidsProfile {
+                SettingsGroup(header: "Apple TV Home Screen", rows: [
+                    AnyView(SettingsToggleRow(icon: "appletv.fill", color: Theme.Colors.iconSilver,
+                                              title: "Show Library Titles in Top Shelf", isOn: Binding(
+                                                get: { topShelfOptedInProfile == profiles.activeProfile.id.uuidString },
+                                                set: { enabled in
+                                                    if enabled {
+                                                        topShelfOptedInProfile = profiles.activeProfile.id.uuidString
+                                                        env.library.writeWidgetSnapshot()
+                                                    } else {
+                                                        TopShelfStorage.disable()
+                                                    }
+                                                }
+                                              ))),
+                    AnyView(Text("Anyone using this Apple TV can see Continue Watching and Recently Added titles on its Home Screen. Guest Mode or adding a profile turns this off.")
+                        .foregroundStyle(Theme.Colors.textSecondary)),
+                ])
+            }
+            #endif
             SettingsGroup(rows: [
                 AnyView(SettingsRow(icon: platformSymbol, color: Theme.Colors.iconGraphite, title: "This Device",
                                     detail: PlatformCapabilities.platform.displayName, showsChevron: false)),
             ])
         }
+        #if os(iOS) || os(macOS)
+        .onChange(of: profiles.spoilerSafeEpisodes) { _, enabled in
+            if enabled { NovaEpisodeCalendar.shared.redactOwnedUnwatchedEvents(library: env.library) }
+        }
+        #endif
     }
 
     private var homeRows: [AnyView] {
@@ -379,6 +409,9 @@ struct ExperienceSettingsContent: View {
                                               title: "Because You Watched", isOn: experienceBinding(\.showBecauseYouWatched))))
         rows.append(AnyView(SettingsToggleRow(icon: "figure.walk.motion", color: Theme.Colors.iconSilver,
                                               title: "Reduce Artwork Motion", isOn: experienceBinding(\.reduceArtworkMotion))))
+        rows.append(AnyView(SettingsToggleRow(icon: "eye.slash", color: Theme.Colors.iconSilver,
+                                              title: "Hide Unwatched Episode Details",
+                                              isOn: $profiles.spoilerSafeEpisodes)))
         return rows
     }
 }

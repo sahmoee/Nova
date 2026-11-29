@@ -8,17 +8,19 @@
 //  prompt), and the results can be saved as a Home shelf, a collection, library
 //  additions, or a queue in one tap.
 //
-//  Everything routes through AISearchService and the user's Cloudflare Worker. When the
-//  Worker isn't configured, the screen explains how to set it up and library search
-//  still works with a local keyword fallback.
+//  Online suggestions use the chosen provider. Library Search remains usable
+//  without linking any account or enabling an online service.
 //
 
 import SwiftUI
 
 struct AIView: View {
     @Binding var path: NavigationPath
+    @AppStorage(AISearchService.providerKey) private var providerRaw = AISearchService.provider.rawValue
+    @AppStorage(AISearchService.workerURLKey) private var workerAddressRaw = ""
     @EnvironmentObject private var env: AppEnvironment
-    @EnvironmentObject private var nav: NavigationCoordinator
+    @AppStorage(NovaPortableAISettings.preferenceKey) private var suggestedProviderRaw = ""
+    @AppStorage(SafeMode.key) private var safeMode = false
     @EnvironmentObject private var library: LibraryStore
 
     @State private var capability: AISearchService.Capability = .discover
@@ -29,6 +31,8 @@ struct AIView: View {
     @State private var state: ViewState = .idle
     @State private var lastPrompt = ""
     @State private var playerItem: MediaItem?
+    @State private var opensAISettings = false
+    @State private var requestID = UUID()
     @FocusState private var promptFocused: Bool
 
     enum ViewState: Equatable { case idle, working, results, empty, error(String) }
@@ -41,6 +45,7 @@ struct AIView: View {
             return ["Dark sci-fi thrillers", "Comfort TV shows",
                     "Mind-bending movies like Inception", "Feel-good 90s comedies"]
         case .librarySearch:
+            if !aiIsConfigured { return ["Alien", "Star Wars", "Planet Earth"] }
             return ["Something funny but not stupid", "A movie with aliens",
                     "Something short to watch tonight"]
         case .buildCollection:
@@ -88,6 +93,11 @@ struct AIView: View {
         }
     }
 
+    private var aiIsConfigured: Bool {
+        guard !safeMode else { return false }
+        return AISearchService.isConfigured
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
@@ -95,8 +105,15 @@ struct AIView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                         header
-                        if !AISearchService.isConfigured {
+                        if !aiIsConfigured || !suggestedProviderRaw.isEmpty {
                             setupBanner
+                        } else {
+                            Button("AI & Family", systemImage: "gearshape") { opensAISettings = true }
+                                .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                        }
+                        if capability.searchesLibrary && (state == .results || state == .empty),
+                           let reason = env.aiSearch.lastFallbackReason {
+                            Text(reason).font(.appFont(14)).foregroundStyle(Theme.Colors.textSecondary)
                         }
                         capabilityPicker
                         promptField
@@ -113,6 +130,7 @@ struct AIView: View {
             .navigationDestination(for: CatalogItem.self) { item in
                 ContentDetailView(item: item)
             }
+            .navigationDestination(isPresented: $opensAISettings) { AISearchSettingsView() }
             .novaFullScreenCover(item: $playerItem) { item in
                 // Present the player as a full-screen cover so no tab bar, sidebar,
                 // or mini-bar remains visible during playback on any platform.
@@ -120,10 +138,20 @@ struct AIView: View {
             }
         }
         .onAppear {
+            chooseAvailableTask()
             if let first = library.recentlyAdded.first ?? library.items.first {
                 ArtworkHeaderCoordinator.shared.select(first, in: .ai)
             }
         }
+        .onChange(of: aiIsConfigured) { _, _ in chooseAvailableTask() }
+        .onChange(of: providerRaw) { _, _ in resetResults(clearPrompt: false) }
+        .onChange(of: workerAddressRaw) { _, _ in
+            if providerRaw == AIProvider.worker.rawValue { resetResults(clearPrompt: false) }
+        }
+    }
+
+    private func chooseAvailableTask() {
+        if !aiIsConfigured && !capability.searchesLibrary { capability = .librarySearch }
     }
 
     /// One compact chooser replaces the long feature-card directory. The prompt
@@ -134,7 +162,9 @@ struct AIView: View {
                 ForEach(AISearchService.Capability.Category.allCases) { category in
                     Section(category.rawValue) {
                         ForEach(AISearchService.Capability.allCases.filter { $0.category == category }) { cap in
-                            Label(cap.rawValue, systemImage: cap.systemImage).tag(cap)
+                            Label(cap.rawValue, systemImage: cap.systemImage)
+                                .tag(cap)
+                                .disabled(!aiIsConfigured && !cap.searchesLibrary)
                         }
                     }
                 }
@@ -147,7 +177,9 @@ struct AIView: View {
                     Text(capability.rawValue)
                         .font(.appFont(18, weight: .semibold))
                         .foregroundStyle(Theme.Colors.textPrimary)
-                    Text(capability.blurb)
+                    Text(capability.searchesLibrary && !aiIsConfigured
+                         ? "Search your own titles on this device"
+                         : capability.blurb)
                         .font(.appFont(14))
                         .foregroundStyle(Theme.Colors.textSecondary)
                         .lineLimit(2)
@@ -160,6 +192,7 @@ struct AIView: View {
         }
         .buttonStyle(NovaListRowStyle())
         .accessibilityLabel("AI task, \(capability.rawValue)")
+        .disabled(state == .working)
         .onChange(of: capability) { _, _ in resetResults() }
     }
 
@@ -195,16 +228,20 @@ struct AIView: View {
                 .accessibilityLabel("Clear prompt")
             }
             Button { run() } label: {
-                Text("Go").font(.appFont(18, weight: .bold))
+                Text(capability.searchesLibrary ? "Search" : "Generate")
+                    .font(.appFont(18, weight: .bold))
             }
             .novaRowStyle()
-            .disabled(prompt.trimmingCharacters(in: .whitespaces).isEmpty && capability != .surpriseMe)
+            .disabled(state == .working || (!aiIsConfigured && !capability.searchesLibrary)
+                      || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && capability != .surpriseMe))
         }
         .padding(Theme.Spacing.md)
         .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
-    private var promptPlaceholder: String { capability.placeholder }
+    private var promptPlaceholder: String {
+        capability.searchesLibrary && !aiIsConfigured ? "Try a movie or show title" : capability.placeholder
+    }
 
     private var suggestionChips: some View {
         Menu {
@@ -221,7 +258,8 @@ struct AIView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .buttonStyle(NovaChipButtonStyle(providesSurface: true))
-        .accessibilityHint("Choose a suggested AI prompt")
+        .accessibilityHint("Choose a suggested search")
+        .disabled(state == .working)
     }
 
     // MARK: - Results
@@ -230,9 +268,7 @@ struct AIView: View {
     private var resultsSection: some View {
         switch state {
         case .idle:
-            if !AISearchService.isConfigured && !capability.searchesLibrary {
-                notConfiguredCard
-            }
+            EmptyView()
         case .working:
             HStack(spacing: Theme.Spacing.md) {
                 ProgressView().tint(Theme.Colors.accent)
@@ -284,57 +320,38 @@ struct AIView: View {
                 title: "AI search unavailable",
                 message: msg,
                 actionTitle: "Set Up AI",
-                action: { nav.selection = .settings }))
+                action: { opensAISettings = true }))
                 .frame(height: 320)
         }
     }
 
-    /// A compact banner on the menu screen when the Worker isn't configured yet.
-    /// Library search still works without it, so this informs rather than blocks.
     private var setupBanner: some View {
-        HStack(spacing: Theme.Spacing.md) {
-            Image(systemName: "wand.and.stars")
-                .font(.appFont(28))
-                .foregroundStyle(Theme.Colors.accent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Set up AI to unlock every feature")
-                    .font(.appFont(17, weight: .semibold))
-                    .foregroundStyle(Theme.Colors.textPrimary)
-                Text("Add your Cloudflare Worker URL in Settings. Library Search works without it.")
-                    .font(.appFont(14))
-                    .foregroundStyle(Theme.Colors.textSecondary)
-            }
-            Spacer()
-            Button("Set Up") { nav.selection = .settings }
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Label(setupTitle, systemImage: safeMode ? "shield" : "sparkles")
+                .font(.appFont(17, weight: .semibold))
+                .foregroundStyle(Theme.Colors.textPrimary)
+            Text(setupMessage)
+                .font(.appFont(15))
+                .foregroundStyle(Theme.Colors.textSecondary)
+            Button("AI & Family", systemImage: "gearshape") { opensAISettings = true }
                 .font(.appFont(15, weight: .semibold))
                 .buttonStyle(NovaChipButtonStyle(providesSurface: true))
         }
         .padding(Theme.Spacing.md)
-        .background(Theme.Colors.card,
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
     }
 
-    private var notConfiguredCard: some View {
-        VStack(spacing: Theme.Spacing.md) {
-            Image(systemName: "sparkles")
-                .font(.appFont(52))
-                .foregroundStyle(Theme.Colors.accent)
-            Text("Set up AI to build shelves and playlists")
-                .font(.appFont(22, weight: .semibold))
-                .foregroundStyle(Theme.Colors.textPrimary)
-                .multilineTextAlignment(.center)
-            Text("AI Discover uses your own Cloudflare Worker. Add its URL in Settings to generate themed shelves and playlists. Library search works without it.")
-                .font(.appFont(17))
-                .foregroundStyle(Theme.Colors.textSecondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 560)
-            FocusableButton(title: "Set Up AI", systemImage: "gearshape", prominent: true) {
-                nav.selection = .settings
-            }
-            .frame(maxWidth: 320)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, Theme.Spacing.lg)
+    private var setupTitle: String {
+        if safeMode { return "Cloud AI is paused" }
+        if !suggestedProviderRaw.isEmpty { return "Review your restored AI setup" }
+        return "Search your library locally"
+    }
+
+    private var setupMessage: String {
+        if safeMode { return "Safe Mode keeps searches on this device." }
+        if !suggestedProviderRaw.isEmpty { return "Review the suggested provider before changing your setup." }
+        return "For AI picks and collections, enter your family code in Settings → AI & Family."
     }
 
     // MARK: - Cards
@@ -360,44 +377,55 @@ struct AIView: View {
 
     // MARK: - Actions
 
-    private func resetResults() {
+    private func resetResults(clearPrompt: Bool = true) {
+        requestID = UUID()
         catalogResults = []; libraryResults = []; collectionSuggestions = []
         state = .idle; lastPrompt = ""
-        prompt = ""
+        if clearPrompt { prompt = "" }
     }
 
     private func run() {
-        let q = prompt.trimmingCharacters(in: .whitespaces)
+        let q = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard state != .working else { return }
+        let task = capability
+        guard aiIsConfigured || task.searchesLibrary else { return }
         // Surprise Me can run with no text; everything else needs a prompt.
-        guard !q.isEmpty || capability == .surpriseMe else { return }
+        guard !q.isEmpty || task == .surpriseMe else { return }
         promptFocused = false
         lastPrompt = q
         state = .working
+        let id = UUID()
+        requestID = id
         Task {
-            if capability.searchesLibrary {
+            guard requestID == id else { return }
+            if task.searchesLibrary {
                 let items = await env.aiSearch.searchLibrary(q, in: library.collapseToShow(library.items))
+                guard requestID == id else { return }
                 libraryResults = library.collapseToShow(items)
                 state = libraryResults.isEmpty ? .empty : .results
             } else {
                 do {
                     let requestedCollections = AISearchService.requestedCollectionCount(in: q)
-                    if capability == .buildCollection, requestedCollections > 1 {
+                    if task == .buildCollection, requestedCollections > 1 {
                         let suggestions = try await env.aiSearch.buildCollections(
                             for: q,
                             count: requestedCollections
                         )
+                        guard requestID == id else { return }
                         collectionSuggestions = suggestions
                         catalogResults = []
                         state = suggestions.isEmpty ? .empty : .results
                     } else {
-                        let items = try await env.aiSearch.run(capability, userText: q, limit: 24)
+                        let items = try await env.aiSearch.run(task, userText: q, limit: 24)
+                        guard requestID == id else { return }
                         catalogResults = items
                         collectionSuggestions = []
                         state = items.isEmpty ? .empty : .results
                     }
                 } catch {
+                    guard requestID == id else { return }
                     let msg = (error as? LocalizedError)?.errorDescription
-                        ?? "AI isn't set up. Add your Cloudflare Worker URL in Settings."
+                        ?? "Set up Nova AI in Settings → AI & Family."
                     state = .error(msg)
                 }
             }
@@ -572,6 +600,7 @@ struct AIView: View {
 /// tab once again exposes the complete AI feature directory.
 struct NewAndHotView: View {
     @Binding var path: NavigationPath
+    @AppStorage(AISearchService.providerKey) private var providerRaw = AISearchService.provider.rawValue
     @EnvironmentObject private var env: AppEnvironment
     @EnvironmentObject private var nav: NavigationCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

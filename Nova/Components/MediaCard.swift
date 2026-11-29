@@ -41,7 +41,13 @@ struct MediaCard: View {
 
     private var width: CGFloat { widthOverride ?? (wide ? Theme.CardSize.wideWidth : Theme.CardSize.posterWidth) }
     private var height: CGFloat { heightOverride ?? (wide ? Theme.CardSize.wideHeight : Theme.CardSize.posterHeight) }
-    private var active: Bool { enabled && (focused || hovered) }
+    private var active: Bool {
+        #if os(macOS)
+        enabled && focused
+        #else
+        enabled && (focused || hovered)
+        #endif
+    }
     private var artworkRadius: CGFloat { wide ? Theme.Radius.card : Theme.Radius.poster }
 
     private var titleText: String {
@@ -120,7 +126,7 @@ struct MediaCard: View {
         .animation(reduceMotion ? nil : Theme.Motion.quick, value: focused)
         .animation(reduceMotion ? nil : Theme.Motion.quick, value: hovered)
         .zIndex(active ? 1 : 0)
-        #if !os(tvOS)
+        #if os(iOS)
         .onHover { hovered = $0 }
         #endif
         .onChange(of: focused) { _, isFocused in
@@ -242,7 +248,7 @@ struct MediaCard: View {
             }
 
             // Resume progress bar.
-            if item.progressFraction > 0 {
+            if item.progressFraction > 0 && (PlatformCapabilities.platform != .mac || item.progressFraction < 1) {
                 progressBar
             }
         }
@@ -413,6 +419,9 @@ struct CatalogPosterCard: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityHint("Open details")
+        #if os(macOS)
+        .help(item.title)
+        #endif
     }
 
     private var accessibilityLabel: String {

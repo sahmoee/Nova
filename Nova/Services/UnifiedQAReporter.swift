@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 #endif
 import Combine
+import CryptoKit
 import Darwin
 
 enum UnifiedQASettings {
@@ -11,6 +12,16 @@ enum UnifiedQASettings {
     static let autoMonitorKey = "nova.qa.monitor.enabled"
     static let touchTrackingKey = "nova.qa.touches.enabled"
     static let testerKey = "nova.qa.tester"
+
+    /// Restore QA once for installations where the old locked-session path disabled it.
+    /// Subsequent changes to the tester's toggle remain their choice.
+    static func restoreAvailabilityIfNeeded(defaults: UserDefaults = .standard) {
+        let migrationKey = "nova.qa.availability-restored.v1"
+        defaults.register(defaults: [enabledKey: true])
+        guard !defaults.bool(forKey: migrationKey) else { return }
+        defaults.set(true, forKey: enabledKey)
+        defaults.set(true, forKey: migrationKey)
+    }
 }
 
 enum NovaQATester: String, CaseIterable, Identifiable {
@@ -55,8 +66,13 @@ enum UnifiedQAPasscode {
     static let unlockedUntilKey = "unified.qa.unlockedUntil"
     static let window: TimeInterval = 10 * 60
     static var isUnlocked: Bool { UserDefaults.standard.double(forKey: unlockedUntilKey) > Date().timeIntervalSinceReferenceDate }
+    static func accepts(_ value: String) -> Bool {
+        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let digest = SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
+        return digest == "7e89aadf5e96c325ae6e9698f7ef1899872bcf0259d85b9cc18c448055b0ca3d"
+    }
     @discardableResult static func unlock(_ value: String) -> Bool {
-        guard value.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("6352") == .orderedSame else { return false }
+        guard accepts(value) else { return false }
         UserDefaults.standard.set(Date().addingTimeInterval(window).timeIntervalSinceReferenceDate, forKey: unlockedUntilKey); return true
     }
 }
@@ -71,15 +87,29 @@ struct UnifiedQAPasscodeGate<Content: View>: View {
             Image(systemName: "lock.shield.fill").font(.largeTitle); Text("QA Access").font(.title2.bold())
             #if os(tvOS)
             SecureField("Passcode", text: $code).frame(maxWidth: 480)
+                .onSubmit(unlock)
             #else
             SecureField("Passcode", text: $code).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.go)
+                #endif
+                .onSubmit(unlock)
             #endif
             if wrong { Text("Incorrect passcode").foregroundStyle(.red).font(.caption) }
-            Button("Unlock") { wrong = !UnifiedQAPasscode.unlock(code); code = ""; unlockedUntil = UserDefaults.standard.double(forKey: UnifiedQAPasscode.unlockedUntilKey) }
+            Button("Unlock", action: unlock)
+                .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .buttonStyle(FocusableButtonStyle(prominent: true))
         }.padding(24).navigationTitle("Quality Assurance")
             .background(Theme.Colors.appBackground.ignoresSafeArea()) } }
     } }
+
+    private func unlock() {
+        wrong = !UnifiedQAPasscode.unlock(code)
+        code = ""
+        unlockedUntil = UserDefaults.standard.double(forKey: UnifiedQAPasscode.unlockedUntilKey)
+    }
 }
 
 struct NovaQADiagnostics: Codable, Sendable {
@@ -281,6 +311,49 @@ struct UnifiedQATicket: Codable, Identifiable {
     var syncState: String?
     var lastSyncError: String?
     var history: [String]?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, number, title, body, severity, status, createdAt, updatedAt, screen
+        case hasScreenshot, environment, resolution, verifiedAt, refileCount
+        case requiresManualReview, syncState, lastSyncError, history
+    }
+
+    /// Early queue entries contain only a ticket number, title and lifecycle data.
+    /// Decode those entries without dropping the entire cross-device queue.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        number = try values.decode(String.self, forKey: .number)
+        let hex = SHA256.hash(data: Data(number.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        let raw = Array(hex)
+        let stableID = [String(raw[0..<8]), String(raw[8..<12]), String(raw[12..<16]), String(raw[16..<20]), String(raw[20..<32])].joined(separator: "-")
+        id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(uuidString: stableID)!
+        title = try values.decodeIfPresent(String.self, forKey: .title) ?? number
+        body = try values.decodeIfPresent(String.self, forKey: .body) ?? ""
+        severity = try values.decodeIfPresent(String.self, forKey: .severity) ?? "major"
+        status = try values.decodeIfPresent(String.self, forKey: .status) ?? "open"
+        updatedAt = try values.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+        createdAt = try values.decodeIfPresent(Date.self, forKey: .createdAt) ?? updatedAt
+        screen = try values.decodeIfPresent(String.self, forKey: .screen) ?? "Unknown screen"
+        hasScreenshot = try values.decodeIfPresent(Bool.self, forKey: .hasScreenshot) ?? false
+        environment = try values.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
+        resolution = try values.decodeIfPresent(String.self, forKey: .resolution)
+        verifiedAt = try values.decodeIfPresent(Date.self, forKey: .verifiedAt)
+        refileCount = try values.decodeIfPresent(Int.self, forKey: .refileCount)
+        requiresManualReview = try values.decodeIfPresent(Bool.self, forKey: .requiresManualReview)
+        syncState = try values.decodeIfPresent(String.self, forKey: .syncState)
+        lastSyncError = try values.decodeIfPresent(String.self, forKey: .lastSyncError)
+        history = try values.decodeIfPresent([String].self, forKey: .history)
+    }
+
+    init(number: String, title: String, body: String, severity: String, screen: String,
+         hasScreenshot: Bool, environment: [String: String], resolution: String? = nil,
+         verifiedAt: Date? = nil, refileCount: Int? = nil, syncState: String? = nil,
+         lastSyncError: String? = nil, history: [String]? = nil) {
+        self.number = number; self.title = title; self.body = body; self.severity = severity
+        self.screen = screen; self.hasScreenshot = hasScreenshot; self.environment = environment
+        self.resolution = resolution; self.verifiedAt = verifiedAt; self.refileCount = refileCount
+        self.syncState = syncState; self.lastSyncError = lastSyncError; self.history = history
+    }
 }
 
 struct NovaQAReportDraft: Identifiable {
@@ -523,7 +596,7 @@ struct UnifiedQAReporter: View {
     @AppStorage(UnifiedQASettings.autoMonitorKey) private var monitorEnabled = true
     @State private var presented = false
     @State private var draft: NovaQAReportDraft?
-    @AppStorage(UnifiedQASettings.enabledKey) private var enabled = false
+    @AppStorage(UnifiedQASettings.enabledKey) private var enabled = true
 
     var body: some View {
         ZStack {
@@ -548,10 +621,12 @@ struct UnifiedQAReporter: View {
         .sheet(isPresented: $presented) { UnifiedQAPasscodeGate { NovaQAHub(app: app, source: source, prefix: prefix, diagnostics: diagnostics).environmentObject(store).environmentObject(runtime) } }
         .sheet(item: $draft) { draft in UnifiedQAPasscodeGate { NovaQATicketEditor(app: app, source: source, prefix: prefix, ticket: nil, draft: draft).environmentObject(store) } }
         .onAppear {
-            guard UnifiedQAPasscode.isUnlocked else { enabled = false; runtime.stop(); return }
+            guard UnifiedQAPasscode.isUnlocked else { runtime.stop(); return }
             if monitorEnabled { runtime.start() }; store.retryAll(source: source)
         }
-        .onChange(of: monitorEnabled) { _, enabled in enabled ? runtime.start() : runtime.stop() }
+        .onChange(of: monitorEnabled) { _, monitoring in
+            if monitoring && UnifiedQAPasscode.isUnlocked { runtime.start() } else { runtime.stop() }
+        }
     }
 
     static func currentScreen() -> String {
@@ -624,7 +699,7 @@ private struct NovaQALongPressCatcher: UIViewRepresentable {
 }
 
 struct UnifiedQASettingsView: View {
-    @AppStorage(UnifiedQASettings.enabledKey) private var enabled = false
+    @AppStorage(UnifiedQASettings.enabledKey) private var enabled = true
     @AppStorage(UnifiedQASettings.longPressKey) private var longPress = true
     @AppStorage(UnifiedQASettings.autoMonitorKey) private var monitor = true
     @AppStorage(UnifiedQASettings.touchTrackingKey) private var touches = true
@@ -638,8 +713,13 @@ struct UnifiedQASettingsView: View {
                 if unlocked { Toggle("Enable QA tools", isOn: $enabled) }
                 else {
                     SecureField("QA passcode", text: $code)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .onSubmit(unlockQA)
                     if wrongCode { Text("Incorrect passcode").foregroundStyle(.red) }
-                    Button("Unlock QA") { wrongCode = !UnifiedQAPasscode.unlock(code); code = ""; unlockedUntil = UserDefaults.standard.double(forKey: UnifiedQAPasscode.unlockedUntilKey) }
+                    Button("Unlock QA", action: unlockQA)
+                        .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 Toggle("Press and hold to report", isOn: $longPress).disabled(!enabled)
                 Toggle("Monitor performance and resources", isOn: $monitor).disabled(!enabled)
@@ -657,7 +737,14 @@ struct UnifiedQASettingsView: View {
                 LabeledContent("Hardware", value: NovaQADeviceIdentity.identifier)
             }
             Section { Text("Nova QA captures playback/source state, library and download counts, SMB configuration, network conditions, memory, thermal state, frame hitches, recent QA activity, and a screenshot. Tickets sync automatically and retain edit, fix, verification, and refile history.").font(.caption).foregroundStyle(.secondary) }
-        }.navigationTitle("Quality Assurance").onAppear { if !unlocked { enabled = false } }
+        }.navigationTitle("Quality Assurance")
+    }
+
+    private func unlockQA() {
+        wrongCode = !UnifiedQAPasscode.unlock(code)
+        code = ""
+        unlockedUntil = UserDefaults.standard.double(forKey: UnifiedQAPasscode.unlockedUntilKey)
+        if !wrongCode { enabled = true }
     }
 }
 
@@ -721,6 +808,12 @@ private struct NovaQAHub: View {
                 }
             }
             .navigationTitle("Nova QA")
+            .task {
+                if UserDefaults.standard.object(forKey: UnifiedQASettings.autoMonitorKey) as? Bool ?? true {
+                    runtime.start()
+                }
+                store.retryAll(source: source)
+            }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
             .sheet(item: $draft) { NovaQATicketEditor(app: app, source: source, prefix: prefix, ticket: nil, draft: $0).environmentObject(store) }
             .sheet(item: $editing) { NovaQATicketEditor(app: app, source: source, prefix: prefix, ticket: $0, draft: nil).environmentObject(store) }

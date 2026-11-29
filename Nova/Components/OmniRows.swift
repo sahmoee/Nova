@@ -205,7 +205,12 @@ struct OmniCatalogCard: View {
                 Text(item.title)
                     .font(.appFont(titleSize, weight: .semibold))
                     .foregroundStyle(.white)
+                    #if os(macOS)
+                    .lineLimit(2, reservesSpace: true)
+                    .fixedSize(horizontal: false, vertical: true)
+                    #else
                     .lineLimit(1)
+                    #endif
                 if let year = item.year {
                     Text(String(year))
                         .font(.appFont(titleSize * 0.8))
@@ -218,6 +223,9 @@ struct OmniCatalogCard: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([item.title, item.year.map(String.init)].compactMap { $0 }.joined(separator: ", "))
+        #if os(macOS)
+        .help(item.title)
+        #endif
     }
 
     private var titleSize: CGFloat {

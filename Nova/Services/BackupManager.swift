@@ -4,18 +4,16 @@
 //
 //  Creates a single "snapshot" that captures everything needed to reproduce the
 //  user's setup on another device: preferences, SMB sources (with passwords), Live
-//  TV playlists (with any logins), installed addons, and all accounts / API keys /
-//  tokens from the Keychain. The snapshot is stored in iCloud key-value storage so
-//  it follows the user's Apple ID, and can be restored manually or offered
-//  automatically on a fresh install.
+//  TV playlists (with any logins), installed addons, and supported non-AI logins.
+//  Private iCloud snapshots follow the user's Apple ID; user-selected contents
+//  can also move through a file, link, or encrypted Nova share code.
 //
 //  Snapshots are platform-neutral JSON, so a snapshot written on iPhone, iPad, or
 //  Apple TV restores on any of the others. Every field is optional, so snapshots
 //  stay forward and backward compatible across app versions.
 //
-//  Secrets are included because the whole point is to move logins between the
-//  user's own devices via their private iCloud. The snapshot lives only in the
-//  user's iCloud KVS, never leaves Apple's sync, and is not written anywhere else.
+//  AI provider suggestions travel only as settings. AI sign-ins, bearer tokens,
+//  self-hosted service URLs, and Safe Mode are always device-local on restore.
 //
 
 import Foundation
@@ -117,7 +115,7 @@ struct BackupContents: OptionSet, Hashable {
     /// The ordered list of categories shown to the user, with copy.
     static let catalog: [Item] = [
         Item(option: .preferences, title: "Preferences",
-             detail: "App settings: playback, subtitles, quality, and your home and discover shelves.",
+             detail: "App settings: playback, subtitles, quality, shelves, and an AI setup suggestion. AI sign-ins, tokens, and custom service addresses stay on each device.",
              systemImage: "slider.horizontal.3", sensitive: false),
         Item(option: .sources, title: "Sources",
              detail: "Your SMB network shares and Live TV playlists (addresses and usernames).",
@@ -126,7 +124,7 @@ struct BackupContents: OptionSet, Hashable {
              detail: "Installed addon catalogs and their configuration.",
              systemImage: "puzzlepiece.extension", sensitive: false),
         Item(option: .secrets, title: "Logins & API keys",
-             detail: "All accounts, passwords, tokens, and API keys (Trakt, Real-Debrid, TMDB, OpenSubtitles, OMDb, SMB and Live TV passwords). Only share with people you trust.",
+             detail: "Includes Trakt, Real-Debrid, TMDB, OpenSubtitles, OMDb, SMB and Live TV logins. AI sign-ins and worker tokens never transfer. Only share with people you trust.",
              systemImage: "key.fill", sensitive: true)
     ]
 }
@@ -189,8 +187,8 @@ enum BackupCompatibility {
         return snapshotVersion <= 1 ? .imported : nil
     }
 
-    /// Passes settings and JSON blobs through the normalizer. Account values and
-    /// secrets are deliberately untouched.
+    /// Normalizes supported JSON blobs and drops device-only AI state and unknown
+    /// secret accounts before any import/preview can see them.
     static func normalize(_ input: BackupSnapshot) -> BackupSnapshot {
         var output = input
         output.settings = input.settings.mapValues { value in
@@ -203,7 +201,7 @@ enum BackupCompatibility {
         output.smbSharesJSON = input.smbSharesJSON.map(normalizeJSONData)
         output.addonsJSON = input.addonsJSON.map(normalizeJSONData)
         output.liveTVJSON = input.liveTVJSON.map(normalizeJSONData)
-        return output
+        return NovaPortableAISettings.normalizedSnapshot(output)
     }
 
     static func normalizeURLScheme(in string: String) -> String {
@@ -247,6 +245,17 @@ enum BackupCompatibility {
         default:
             return (object, false)
         }
+    }
+}
+
+// A code is scoped to Nova's first-party sharing service. Never follow a
+// redirect with a share lookup or encrypted payload.
+private final class NovaShareNoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
 
@@ -393,15 +402,14 @@ final class BackupManager: ObservableObject {
         "reco.feedback.v1"                       // recommendation feedback (hidden/genres)
     ]
 
-    /// Prefixes for every app-owned UserDefaults key. The backup captures ALL keys
-    /// under these prefixes automatically, so any setting added in the future is
-    /// included without updating a list. This guarantees a complete backup.
-    private let settingPrefixes = ["settings.", "discover.", "player.", "home.", "ai.", "whatsNew."]
-
     /// Captures every app-owned preference into the snapshot, by scanning all
     /// UserDefaults keys under the known prefixes and encoding each by its real type.
     private func captureAllSettings(into snap: inout BackupSnapshot) {
         let defaults = UserDefaults.standard
+        // Export selected behavior, not account state or endpoint configuration.
+        if let suggestion = NovaPortableAISettings.validatedProvider(AISearchService.provider.rawValue) {
+            snap.settings[NovaPortableAISettings.preferenceKey] = .string(suggestion)
+        }
         let all = defaults.dictionaryRepresentation()
         for (key, value) in all {
             guard SettingsDataPolicy.domain(for: key) == .preferences else { continue }
@@ -429,7 +437,7 @@ final class BackupManager: ObservableObject {
         var accounts = CredentialKey.allCases.map { $0.rawValue }
         accounts.append(KeychainStore.realDebridTokenAccount)
         accounts.append(contentsOf: smbShareIDs.map { "smb.\($0.uuidString)" })
-        return accounts
+        return accounts.filter(NovaPortableAISettings.allowsBackupSecret)
     }
 
     // MARK: - Create
@@ -512,13 +520,29 @@ final class BackupManager: ObservableObject {
             return false
         }
         if defaults.string(forKey: lastAutoSyncKey) == stamp { return false }
-        let contents = availableContents(in: snap).subtracting(.secrets)
-        guard !contents.isEmpty else {
-            defaults.set(stamp, forKey: lastAutoSyncKey)
-            return false
+        let cloud = CloudSync.shared
+        var bootstrap = snap
+        bootstrap.settings = snap.settings.filter { key, _ in
+            defaults.object(forKey: SettingsDataPolicy.localPreferenceKey(for: key)) == nil
+                && cloud.object(forKey: SettingsDataPolicy.cloudPreferenceKey(for: key)) == nil
         }
-        apply(snap, restoring: contents)
+        if readSupportFile("smb_shares.json") != nil || cloud.data(forKey: "cloud.smbShares") != nil {
+            bootstrap.smbSharesJSON = nil
+        }
+        if readSupportFile("addons.json") != nil || cloud.data(forKey: "cloud.addons") != nil {
+            bootstrap.addonsJSON = nil
+        }
+        if liveTVJSON() != nil || cloud.data(forKey: LiveTVSourceStore.cloudKey) != nil {
+            bootstrap.liveTVJSON = nil
+        } else {
+            bootstrap.liveTVJSON = liveTVJSONStrippingCredentials(bootstrap.liveTVJSON)
+        }
+        let contents = availableContents(in: bootstrap).subtracting(.secrets)
         defaults.set(stamp, forKey: lastAutoSyncKey)
+        guard !contents.isEmpty else { return false }
+        cloud.withoutCloudWrites {
+            apply(bootstrap, restoring: contents)
+        }
         return true
     }
 
@@ -708,12 +732,14 @@ final class BackupManager: ObservableObject {
     /// Keeps the three most recent local setups that a household sync replaced, so a
     /// simultaneous edit on two devices is never silently lost.
     func saveHouseholdConflictCopy(_ data: Data) {
+        guard let snapshot = try? BackupCompatibility.decode(data).snapshot,
+              let safe = try? JSONEncoder().encode(snapshot) else { return }
         let fm = FileManager.default
         guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
         let dir = support.appendingPathComponent("HouseholdConflictCopies", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let stamp = Self.isoFormatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        try? data.write(to: dir.appendingPathComponent("Nova-local-\(stamp).nova"), options: [.atomic])
+        try? safe.write(to: dir.appendingPathComponent("Nova-local-\(stamp).nova"), options: [.atomic])
         let existing = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == "nova" }
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
@@ -727,40 +753,10 @@ final class BackupManager: ObservableObject {
     /// `contents`. By default secrets are excluded so the file is safe to share; a
     /// household can opt to include secrets to move logins between trusted devices.
     func exportSnapshotFile(including contents: BackupContents = .safe) -> URL? {
-        var snap = BackupSnapshot()
-        snap.deviceName = deviceName()
-        captureDeletionAcknowledgements(into: &snap)
+        let createdAt = Date()
+        guard let data = buildSnapshotData(including: contents, createdAt: createdAt) else { return nil }
 
-        if contents.contains(.preferences) {
-            captureAllSettings(into: &snap)
-            let defaults = UserDefaults.standard
-            for k in settingDataKeys {
-                if let v = defaults.data(forKey: k) { snap.settings[k] = .data(v) }
-            }
-        }
-        if contents.contains(.sources) {
-            snap.smbSharesJSON = readSupportFile("smb_shares.json")
-            // Live TV goes with the sources category. Its embedded usernames and
-            // passwords are only kept when the user also opts into secrets.
-            let liveTV = liveTVJSON()
-            snap.liveTVJSON = contents.contains(.secrets)
-                ? liveTVJSONWithCredentials(liveTV)
-                : liveTVJSONStrippingCredentials(liveTV)
-        }
-        if contents.contains(.addons) {
-            snap.addonsJSON = readSupportFile("addons.json")
-        }
-        if contents.contains(.secrets) {
-            // Include passwords, tokens, and API keys for trusted household sharing.
-            let shareIDs = smbShareIDs(from: snap.smbSharesJSON ?? readSupportFile("smb_shares.json"))
-            for account in secretAccounts(smbShareIDs: shareIDs) {
-                if let value = keychain.get(account) { snap.secrets[account] = value }
-            }
-        }
-
-        guard let data = try? JSONEncoder().encode(snap) else { return nil }
-
-        let stamp = Self.isoFormatter.string(from: snap.createdAt)
+        let stamp = Self.isoFormatter.string(from: createdAt)
             .replacingOccurrences(of: ":", with: "-")
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("Nova-\(stamp).nova")
@@ -777,12 +773,17 @@ final class BackupManager: ObservableObject {
     /// Builds the encoded snapshot blob for the chosen categories (the same content
     /// rules as the shareable file, including credential stripping when secrets are
     /// not opted in). Shared by file export and code sharing.
-    private func buildSnapshotData(including contents: BackupContents) -> Data? {
+    private func buildSnapshotData(including contents: BackupContents, createdAt: Date = Date()) -> Data? {
         var snap = BackupSnapshot()
+        snap.createdAt = createdAt
         snap.deviceName = deviceName()
         captureDeletionAcknowledgements(into: &snap)
         if contents.contains(.preferences) {
             captureAllSettings(into: &snap)
+            // Shared setups use the existing hosted relay, even if their
+            // sender prefers a personal sign-in on their own devices.
+            snap.settings[NovaPortableAISettings.preferenceKey] = .string(AIProvider.worker.rawValue)
+
             let defaults = UserDefaults.standard
             for k in settingDataKeys {
                 if let v = defaults.data(forKey: k) { snap.settings[k] = .data(v) }
@@ -818,10 +819,19 @@ final class BackupManager: ObservableObject {
     private struct ShareCreateResponse: Decodable { let code: String; let expiresAt: String? }
     private struct ShareFetchResponse: Decodable { let snapshot: String; let contents: Int?; let enc: Bool? }
 
-    /// The Worker base URL, reused from the AI Search configuration.
-    private var shareWorkerURL: URL? { AISearchService.workerURL }
+    /// Sharing is independent of anyone's AI mode, custom endpoint, and token.
+    private var shareWorkerURL: URL? { NovaWorkerConfiguration.baseURL(NovaWorkerConfiguration.defaultBaseURL) }
 
-    /// Whether code sharing can be used (the Worker URL is configured).
+    private func sendShareRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        let session = URLSession(configuration: config, delegate: NovaShareNoRedirect(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        return try await session.data(for: request)
+    }
+
+    /// Code sharing does not need a configured AI service.
     var canShareViaCode: Bool { shareWorkerURL != nil }
 
     /// Uploads a snapshot (with the chosen categories) to the Worker and returns a
@@ -847,10 +857,9 @@ final class BackupManager: ObservableObject {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            for (k, v) in AISearchService.authHeaders { req.setValue(v, forHTTPHeaderField: k) }
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             req.timeoutInterval = 30
-            let (respData, response) = try await AppNetworking.shared.data(for: req)
+            let (respData, response) = try await sendShareRequest(req)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 NovaLog.sync.error("Share create failed (bad status)")
                 return nil
@@ -873,21 +882,22 @@ final class BackupManager: ObservableObject {
     /// Data (ready for contentsOfSnapshotData / importSnapshotData), or nil.
     func fetchSharedSnapshot(code: String) async -> Data? {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let base = shareWorkerURL, !trimmed.isEmpty else { return nil }
+        guard let base = shareWorkerURL, trimmed.utf8.count <= 53 else { return nil }
         // Split "<lookup>~<base64 key>". Uppercase ONLY the lookup part (the key is
         // case-sensitive base64).
         let parts = trimmed.split(separator: "~", maxSplits: 1, omittingEmptySubsequences: false)
-        let lookup = String(parts[0]).uppercased()
+        guard let lookup = parts.first.map({ String($0).uppercased() }),
+              lookup.range(of: "^[A-Z2-9]{8}$", options: .regularExpression) != nil else { return nil }
         let keyB64 = parts.count > 1 ? String(parts[1]) : nil
+        if let keyB64, Data(base64Encoded: keyB64)?.count != 32 { return nil }
         let url = NovaWorkerConfiguration.endpoint(base: base, path: NovaIdentifiers.WorkerPath.shareFetch)
         do {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            for (k, v) in AISearchService.authHeaders { req.setValue(v, forHTTPHeaderField: k) }
             req.httpBody = try JSONSerialization.data(withJSONObject: ["code": lookup])
             req.timeoutInterval = 30
-            let (respData, response) = try await AppNetworking.shared.data(for: req)
+            let (respData, response) = try await sendShareRequest(req)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 NovaLog.sync.error("Share fetch failed (bad status)")
                 return nil
@@ -896,6 +906,7 @@ final class BackupManager: ObservableObject {
             guard let blob = Data(base64Encoded: decoded.snapshot) else { return nil }
             // Encrypted payload: decrypt with the key from the code. If the key is
             // missing we can't recover it — fail rather than returning ciphertext.
+            let plaintext: Data
             if decoded.enc == true {
                 guard let keyB64, let keyData = Data(base64Encoded: keyB64),
                       let box = try? AES.GCM.SealedBox(combined: blob),
@@ -903,9 +914,12 @@ final class BackupManager: ObservableObject {
                     NovaLog.sync.error("Share fetch: decryption failed (bad or missing key)")
                     return nil
                 }
-                return plain
+                plaintext = plain
+            } else {
+                plaintext = blob // legacy first-party code
             }
-            return blob  // legacy unencrypted snapshot
+            guard let safe = try? BackupCompatibility.decode(plaintext).snapshot else { return nil }
+            return try? JSONEncoder().encode(safe)
         } catch {
             NovaLog.sync.error("Share fetch error: \(String(describing: error), privacy: .public)")
             return nil
@@ -921,7 +935,7 @@ final class BackupManager: ObservableObject {
               let decoded = try? BackupCompatibility.decode(data, fileName: url.lastPathComponent) else {
             return nil
         }
-        return availableContents(in: decoded.snapshot)
+        return availableContents(in: sanitizedForCurrentDeletionState(decoded.snapshot))
     }
 
     /// Downloads a snapshot from a URL (e.g. a link or one encoded in a QR code) and
@@ -947,10 +961,10 @@ final class BackupManager: ObservableObject {
                 data.append(byte)
             }
             // Validate it actually decodes as a snapshot before handing it back.
-            guard (try? BackupCompatibility.decode(data, fileName: url.lastPathComponent)) != nil else {
+            guard let safe = try? BackupCompatibility.decode(data, fileName: url.lastPathComponent).snapshot else {
                 return nil
             }
-            return data
+            return try? JSONEncoder().encode(safe)
         } catch {
             NovaLog.sync.error("Snapshot download failed or was cancelled")
             return nil
@@ -991,7 +1005,7 @@ final class BackupManager: ObservableObject {
         guard let record = loadSnapshotRecordFromCloud() else { return }
         var snapshot = record.snapshot
         if domain == .addons { snapshot.addonsJSON = nil }
-        snapshot.settings = snapshot.settings.filter { SettingsDataPolicy.domain(for: $0.key) != domain }
+        snapshot.settings = snapshot.settings.filter { SettingsDataPolicy.snapshotDomain(for: $0.key) != domain }
         snapshot.deletionAcknowledgements[domain.rawValue] = CloudSync.shared.deletionDate(domain)
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         writeUbiquityBackup(data)
@@ -1044,7 +1058,17 @@ final class BackupManager: ObservableObject {
         let snap = sanitizedForCurrentDeletionState(snap)
         let defaults = UserDefaults.standard
         if contents.contains(.preferences) {
+            if let suggestion = NovaPortableAISettings.suggestedProvider(in: snap.settings) {
+                if suggestion == AISearchService.provider.rawValue {
+                    defaults.removeObject(forKey: NovaPortableAISettings.preferenceKey)
+                } else {
+                    defaults.set(suggestion, forKey: NovaPortableAISettings.preferenceKey)
+                }
+            }
+            // Imported AI intent stays a suggestion. Do not mirror it through KVS,
+            // modify Safe Mode, or overwrite the active provider/configuration.
             for (k, v) in snap.settings {
+                guard SettingsDataPolicy.domain(for: k) == .preferences else { continue }
                 let localKey = SettingsDataPolicy.localPreferenceKey(for: k)
                 let cloudKey = k == "stream.history.v1" ? StreamHistoryStore.cloudKey
                     : SettingsDataPolicy.cloudPreferenceKey(for: k)
@@ -1078,7 +1102,7 @@ final class BackupManager: ObservableObject {
             CloudSync.shared.setData(addons, forKey: "cloud.addons")
         }
         if contents.contains(.secrets) {
-            for (account, value) in snap.secrets {
+            for (account, value) in snap.secrets where NovaPortableAISettings.allowsBackupSecret(account) {
                 try? keychain.set(value, for: account)
             }
         }

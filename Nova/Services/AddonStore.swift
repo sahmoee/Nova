@@ -53,6 +53,7 @@ final class AddonStore: ObservableObject {
 
     /// iCloud KVS key for the addon list.
     private static let cloudKey = "cloud.addons"
+    private static let emptyCloudKey = "cloud.addons.explicitEmpty.v1"
 
     /// Stremio's official metadata addon (public, no config). Provides meta +
     /// catalogs keyed by IMDB id — not streams.
@@ -73,7 +74,8 @@ final class AddonStore: ObservableObject {
         CloudSync.shared.externalChange
             .receive(on: RunLoop.main)
             .sink { [weak self] keys in
-                if keys.contains(Self.cloudKey) || keys.contains(SettingsDataDomain.addons.deletionKey) {
+                if keys.contains(Self.cloudKey) || keys.contains(Self.emptyCloudKey)
+                    || keys.contains(SettingsDataDomain.addons.deletionKey) {
                     self?.mergeFromCloud()
                 }
             }
@@ -101,7 +103,7 @@ final class AddonStore: ObservableObject {
         addons = (try? decoder.decode([InstalledAddon].self, from: data)) ?? []
     }
 
-    private func persist() {
+    private func persist(explicitlyRemovingLast: Bool = false) {
         persistenceGeneration += 1
         let generation = persistenceGeneration
         let snapshot = addons.map { addon -> InstalledAddon in
@@ -115,6 +117,7 @@ final class AddonStore: ObservableObject {
                 let data = try await disk.write(snapshot)
                 guard generation == persistenceGeneration else { return }
                 CloudSync.shared.setData(data, forKey: Self.cloudKey)
+                CloudSync.shared.setBool(explicitlyRemovingLast && snapshot.isEmpty, forKey: Self.emptyCloudKey)
                 lastPersistenceError = nil
             } catch {
                 lastPersistenceError = error.localizedDescription
@@ -128,11 +131,8 @@ final class AddonStore: ObservableObject {
         applySettingsDeletion()
         guard let data = CloudSync.shared.data(forKey: Self.cloudKey),
               let cloudAddons = try? decoder.decode([InstalledAddon].self, from: data) else { return }
-        // Last-write-wins by adopting the cloud set when it's non-empty.
-        // FIX: enforce the documented "non-empty" condition. An empty cloud list
-        // (e.g. pushed by a fresh device before seeding) previously wiped every
-        // locally installed addon.
-        guard !cloudAddons.isEmpty else { return }
+        // Legacy empty snapshots are ambiguous. Only an explicit removal clears a populated list.
+        guard !cloudAddons.isEmpty || CloudSync.shared.bool(forKey: Self.emptyCloudKey) == true else { return }
         if cloudAddons != addons {
             persistenceGeneration += 1
             let generation = persistenceGeneration
@@ -223,7 +223,7 @@ final class AddonStore: ObservableObject {
         lastRemoved = removed
         lastRemovedSecret = KeychainStore.shared.get(removed.secureManifestAccount)
         try? KeychainStore.shared.delete(removed.secureManifestAccount)
-        persist()
+        persist(explicitlyRemovingLast: addons.isEmpty)
     }
 
     func undoLastRemoval() {

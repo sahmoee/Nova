@@ -2,13 +2,8 @@
 //  SettingsView.swift
 //  Nova
 //
-//  The Settings home. On iOS/iPadOS it's an Apple-Settings-style directory: grouped
-//  rounded cards of rows, each with a colored icon tile, that push into a category
-//  screen. On tvOS it is a short, native focus-driven directory. Each category
-//  pushes its own vertically scrolling screen so the Siri Remote never has to
-//  cross competing scroll regions.
+//  A shared settings directory, adapted for touch, pointer, and remote input.
 //
-
 import SwiftUI
 
 struct SettingsView: View {
@@ -18,6 +13,8 @@ struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
 
     @State private var settingsSearch = ""
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorSchemeContrast) private var contrast
 
     // MARK: - Directory model
 
@@ -29,7 +26,12 @@ struct SettingsView: View {
         let title: String
         var detail: String? = nil
         var status: Color? = nil
+        var keywords: String = ""
         let destination: () -> AnyView
+    }
+
+    private struct CategoryRoute: Hashable {
+        let id: String
     }
 
     private struct CategoryGroup: Identifiable {
@@ -46,57 +48,166 @@ struct SettingsView: View {
         #endif
     }
 
-    // MARK: - iOS / iPadOS directory
+    // MARK: - iPhone, iPad, and Mac
 
     #if !os(tvOS)
     private var iOSBody: some View {
         NavigationStack(path: $path) {
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Settings")
-                            .font(Theme.Font.screenTitle())
-                        Text("Playback, library, connections, and privacy")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(.isHeader)
-
+                VStack(alignment: .leading, spacing: 24) {
+                    #if !os(macOS)
+                    heading
+                    #endif
                     searchField
-
-                    if filteredGroups.isEmpty {
-                        EmptyStateView(
-                            systemImage: "magnifyingglass",
-                            title: "No settings found",
-                            message: "Try a broader search term."
-                        )
-                        .frame(minHeight: 280)
-                    } else {
-                        ForEach(filteredGroups) { group in
-                            SettingsGroup(header: group.header, rows: group.items.map { rowLink(for: $0) })
+                    if searchQuery.isEmpty {
+                        if dynamicTypeSize.isAccessibilitySize {
+                            stackedDirectory
+                        } else {
+                            ViewThatFits(in: .horizontal) {
+                                wideDirectory
+                                stackedDirectory
+                            }
                         }
+                    } else {
+                        searchResults
                     }
                 }
-                .padding(.horizontal, Theme.isCompact ? Theme.Spacing.md : Theme.Spacing.edge)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
                 .padding(.bottom, Theme.Spacing.xl)
-                .frame(maxWidth: 900, alignment: .leading)
+                .frame(maxWidth: 1120, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.Colors.appBackground.ignoresSafeArea())
+            .navigationTitle("Settings")
+            .navigationDestination(for: CategoryRoute.self) { route in
+                if let category = (directoryGroups.flatMap(\.items) + quickActions)
+                    .first(where: { $0.id == route.id }) {
+                    category.destination()
+                }
+            }
         }
+    }
+
+    private var heading: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Nova", systemImage: "gearshape")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text("Settings")
+                .font(.largeTitle.weight(.bold))
+                .foregroundStyle(.primary)
+                .accessibilityAddTraits(.isHeader)
+        }
+    }
+
+    private var stackedDirectory: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            #if os(macOS)
+            ForEach(directoryGroups.prefix(1)) { directorySection($0) }
+            if !quickActions.isEmpty { quickAccess }
+            ForEach(directoryGroups.dropFirst()) { directorySection($0) }
+            #else
+            if !quickActions.isEmpty { quickAccess }
+            ForEach(directoryGroups) { directorySection($0) }
+            #endif
+        }
+    }
+
+    private var wideDirectory: some View {
+        HStack(alignment: .top, spacing: 24) {
+            let groups = directoryGroups
+            VStack(alignment: .leading, spacing: 24) {
+                if !quickActions.isEmpty { quickAccess }
+                ForEach(groups.prefix(2)) { directorySection($0) }
+            }
+            .frame(minWidth: 330, maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 24) {
+                ForEach(groups.dropFirst(2)) { directorySection($0) }
+            }
+            .frame(minWidth: 330, maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minWidth: 730)
+    }
+
+    private var quickAccess: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Quick access")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(quickActions) { category in
+                NavigationLink(value: CategoryRoute(id: category.id)) {
+                    HStack(spacing: 14) {
+                        SettingsIconTile(systemImage: category.icon, color: category.color)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(category.title).font(.headline)
+                                .foregroundStyle(.primary)
+                            if let detail = category.detail {
+                                Text(detail).font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(14)
+                    .accessibilityElement(children: .combine)
+                }
+                .buttonStyle(SettingsRowButtonStyle())
+                .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16)
+                        .strokeBorder(.primary.opacity(contrast == .increased ? 0.4 : 0.12))
+                        .allowsHitTesting(false)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .accessibilityIdentifier("settings.quick.\(category.id)")
+            }
+        }
+    }
+
+    private var searchResults: some View {
+        Group {
+            if filteredGroups.isEmpty {
+                EmptyStateView(systemImage: "magnifyingglass", title: "No settings found",
+                               message: "Try searching for playback, profiles, or backup.")
+                    .frame(minHeight: 220)
+            } else {
+                ForEach(filteredGroups) { directorySection($0) }
+            }
+        }
+    }
+
+    private func directorySection(_ group: CategoryGroup) -> some View {
+        SettingsGroup(header: group.header, rows: group.items.map { rowLink(for: $0) })
     }
 
     private var searchField: some View {
         HStack(spacing: Theme.Spacing.sm) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(Theme.Colors.textTertiary)
-            TextField("Search settings", text: $settingsSearch)
+            TextField("Search settings", text: $settingsSearch, prompt:
+                PlatformCapabilities.platform == .mac ? Text("") : nil)
                 .textFieldStyle(.plain)
-                .font(.appFont(SettingsMetrics.title))
-                .foregroundStyle(Theme.Colors.textPrimary)
+                .font(.body)
+                #if os(macOS)
+                .overlay(alignment: .leading) {
+                    if settingsSearch.isEmpty {
+                        Text("Search settings")
+                            .foregroundStyle(.primary.opacity(0.72))
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                #endif
+                .foregroundStyle(.primary)
                 .autocorrectionDisabled(true)
+                .accessibilityIdentifier("settings.search")
             if !settingsSearch.isEmpty {
                 Button { settingsSearch = "" } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.Colors.textTertiary)
@@ -109,12 +220,16 @@ struct SettingsView: View {
         .padding(.horizontal, SettingsMetrics.rowSpacing + 2)
         .frame(minHeight: 44)
         .padding(.vertical, 4)
-        .cinematicGlass(radius: SettingsMetrics.groupRadius)
+        .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(contrast == .increased ? 0.4 : 0.12))
+                .allowsHitTesting(false)
+        }
     }
 
     private func rowLink(for cat: Category) -> AnyView {
         AnyView(
-            NavigationLink { cat.destination() } label: {
+            NavigationLink(value: CategoryRoute(id: cat.id)) {
                 SettingsRow(icon: cat.icon, color: cat.color, title: cat.title,
                             detail: cat.detail, status: cat.status)
             }
@@ -122,14 +237,21 @@ struct SettingsView: View {
         )
     }
 
-    /// Groups filtered by the search query (matched against the row titles).
+    private var searchQuery: String {
+        settingsSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var filteredGroups: [CategoryGroup] {
-        let query = settingsSearch.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty else { return directoryGroups }
-        return directoryGroups.compactMap { group in
-            let items = group.items.filter {
-                [$0.title, $0.detail ?? "", $0.id]
-                    .contains { $0.localizedCaseInsensitiveContains(query) }
+        let terms = searchQuery.split(whereSeparator: \.isWhitespace)
+        var groups = directoryGroups
+        if !quickActions.isEmpty {
+            groups.insert(CategoryGroup(header: "Quick access", items: quickActions), at: 0)
+        }
+        return groups.compactMap { group in
+            let items = group.items.filter { category in
+                let searchable = [category.title, category.detail ?? "", category.id,
+                                  category.keywords, group.header ?? ""].joined(separator: " ")
+                return terms.allSatisfy { searchable.localizedStandardContains(String($0)) }
             }
             return items.isEmpty ? nil : CategoryGroup(header: group.header, items: items)
         }
@@ -141,43 +263,19 @@ struct SettingsView: View {
     #if os(tvOS)
     private var tvOSBody: some View {
         NavigationStack(path: $path) {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 20) {
                 TVPageHeading(title: "Settings", systemImage: "gearshape.fill")
                     .padding(.horizontal, TVReferenceStyle.edge)
                     .padding(.top, TVReferenceStyle.top)
 
                 List {
-                    Section {
-                        ForEach(tvCategories) { cat in
-                            NavigationLink {
-                                cat.destination()
-                            } label: {
-                                HStack(spacing: 24) {
-                                    Image(systemName: cat.icon)
-                                        .font(.system(size: 28, weight: .medium))
-                                        .frame(width: 44)
-                                        .accessibilityHidden(true)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(cat.title)
-                                            .font(.system(size: 28, weight: .semibold))
-                                        if let detail = cat.detail {
-                                            Text(detail)
-                                                .font(.system(size: 19))
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
-                                .contentShape(Rectangle())
-                                .accessibilityElement(children: .combine)
-                            }
-                            .accessibilityHint("Opens \(cat.title) settings")
+                    if !quickActions.isEmpty {
+                        Section("Quick access") {
+                            ForEach(quickActions) { tvRow(for: $0) }
                         }
-                    } header: {
-                        Text("Nova")
-                    } footer: {
-                        Text("Choose a category. Press Back to return here; press Back again to open Nova's navigation menu.")
+                    }
+                    Section("Preferences") {
+                        ForEach(tvCategories) { tvRow(for: $0) }
                     }
                 }
                 .listStyle(.plain)
@@ -190,42 +288,91 @@ struct SettingsView: View {
         }
     }
 
+    private func tvRow(for cat: Category) -> some View {
+        NavigationLink { cat.destination() } label: {
+            HStack(spacing: 22) {
+                Image(systemName: cat.icon)
+                    .font(.system(size: 29, weight: .medium))
+                    .frame(width: 48)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(cat.title)
+                        .font(.system(size: 29, weight: .semibold))
+                    if let detail = cat.detail {
+                        Text(detail)
+                            .font(.system(size: 21))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 12)
+            }
+            .frame(maxWidth: .infinity, minHeight: 80, alignment: .leading)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+        }
+        .accessibilityIdentifier("settings.tv.\(cat.id)")
+    }
+
     private var tvCategories: [Category] {
         func tab(_ id: String, _ title: String, _ detail: String, _ icon: String,
                  _ destination: @escaping () -> AnyView) -> Category {
             Category(id: id, icon: icon, color: Theme.Colors.accent, title: title,
                      detail: detail, destination: destination)
         }
-        return [
+
+        var categories = [
             tab("playback", "Playback", "Player, streams, subtitles, and Auto-Play", "play.rectangle") {
                 AnyView(TVPlayerSettingsPanel())
             },
-            tab("sources", "Sources", "Media servers, shares, add-ons, and accounts", "externaldrive.connected.to.line.below") {
-                AnyView(TVSourcesSettingsPanel())
-            },
-            tab("library", "Library", "Downloads, folders, search, and storage", "rectangle.stack") {
+            tab("library", "Library & Downloads", "Folders, history, downloads, and storage", "rectangle.stack") {
                 AnyView(TVLibrarySettingsPanel())
             },
-            tab("experience", "Experience", "Home, profiles, interface, and accessibility", "appletv") {
+            tab("experience", "Home & Profiles", "Shelves, viewing profiles, and appearance", "house") {
                 AnyView(TVInterfaceSettingsPanel())
             },
             tab("accessibility", "Accessibility", "Text, motion, contrast, and transparency", "accessibility") {
                 AnyView(SettingsScreen(title: "Accessibility") { AccessibilitySettingsContent() })
             },
-            tab("data", "Data & Privacy", "iCloud, snapshots, diagnostics, and legal", "hand.raised") {
-                AnyView(TVDataSettingsPanel(addonStore: env.addonStore))
+            tab("data", "Privacy & Support", "Diagnostics, maintenance, and legal", "hand.raised") {
+                AnyView(TVDataSettingsPanel())
             }
         ]
+        if !settings.guestMode {
+            categories.insert(tab("sources", "Sources & Accounts", "Media servers, shares, add-ons, and accounts",
+                                  "externaldrive.connected.to.line.below") { AnyView(TVSourcesSettingsPanel()) }, at: 1)
+        }
+        return categories
     }
     #endif
 
     // MARK: - Categories
 
-    /// Every category, flat. iOS arranges these into the grouped directory.
-    private var allCategories: [Category] {
-        directoryGroups.flatMap(\.items)
+    private var quickActions: [Category] {
+        guard !settings.guestMode else { return [] }
+        return [
+            quickAction("aisearch", "AI & Family", "Set up AI search or enter a family code",
+                        "sparkles", "artificial intelligence household PIN worker recommendations") {
+                AnyView(AISearchSettingsView())
+            },
+            quickAction("backup", "Sync & Backup", backupDetail,
+                        "icloud", "iCloud restore export import snapshot share setup transfer") {
+                #if os(tvOS)
+                AnyView(TVBackupSettingsPanel(addonStore: env.addonStore) { AnyView(BackupView()) })
+                #else
+                AnyView(BackupView())
+                #endif
+            }
+        ]
     }
 
+    private func quickAction(_ id: String, _ title: String, _ detail: String, _ icon: String,
+                             _ keywords: String, _ destination: @escaping () -> AnyView) -> Category {
+        Category(id: id, icon: icon, color: Theme.Colors.accent, title: title, detail: detail,
+                 keywords: keywords, destination: destination)
+    }
+
+    #if !os(tvOS)
     private var directoryGroups: [CategoryGroup] {
         var groups: [CategoryGroup] = []
 
@@ -242,8 +389,8 @@ struct SettingsView: View {
                 AnyView(SettingsScreen(title: "Streaming") { StreamingSettingsContent() })
             })
         }
-        core.append(Category(id: "appearance", icon: "paintbrush.fill", color: Theme.Colors.iconRed, title: "Appearance") {
-            AnyView(SettingsScreen(title: "Appearance") { AppearanceSettingsContent() })
+        core.append(Category(id: "appearance", icon: "paintbrush.fill", color: Theme.Colors.iconRed, title: "Browse Layout") {
+            AnyView(SettingsScreen(title: "Browse Layout") { AppearanceSettingsContent() })
         })
         core.append(Category(id: "subtitles", icon: "captions.bubble.fill", color: Theme.Colors.iconSilver, title: "Subtitles") {
             AnyView(SettingsScreen(title: "Subtitles") { SubtitleSettingsContent() })
@@ -257,7 +404,7 @@ struct SettingsView: View {
         if !settings.guestMode {
             var accounts: [Category] = [
                 Category(id: "sources", icon: "point.3.connected.trianglepath.dotted", color: Theme.Colors.iconSilver,
-                         title: "Sources & Health", detail: sourcesHealthDetail, status: sourcesHealthStatusColor) {
+                         title: "Sources & Health", detail: sourcesHealthDetail, status: sourcesHealthStatusColor, keywords: "SMB server Plex Jellyfin Emby stream URL") {
                              AnyView(SourcesView())
                          },
             ]
@@ -271,11 +418,6 @@ struct SettingsView: View {
                     AnyView(AddonsView())
                 })
             }
-            accounts.append(Category(id: "aisearch", icon: "sparkles", color: Theme.Colors.iconRed, title: "AI Search",
-                                     detail: AISearchService.isConfigured ? "Ready" : "Set up",
-                                     status: AISearchService.isConfigured ? Theme.Colors.success : Theme.Colors.warning) {
-                AnyView(AISearchSettingsView())
-            })
             accounts.append(Category(id: "playlink", icon: "link", color: Theme.Colors.iconGraphite, title: "Play from Link") {
                 AnyView(PlayFromLinkView())
             })
@@ -304,7 +446,7 @@ struct SettingsView: View {
             },
         ]))
 
-        groups.append(CategoryGroup(header: "Playback Tools", items: [
+        var tools: [Category] = [
             Category(id: "bookmarks", icon: "bookmark.fill", color: Theme.Colors.iconRed,
                      title: "Playback Bookmarks", detail: "Saved moments across your library") {
                 AnyView(NovaBookmarksView(item: nil))
@@ -321,42 +463,30 @@ struct SettingsView: View {
                      title: "Sleep Timer", detail: NovaSleepTimerManager.shared.isActive ? NovaSleepTimerManager.shared.displayString : "Off") {
                 AnyView(NovaSleepTimerSheet())
             },
-        ]))
+        ]
 
         #if os(iOS)
-        groups.append(CategoryGroup(header: "Calendar", items: [
-            Category(id: "calendar", icon: "calendar", color: Theme.Colors.iconGraphite,
-                     title: "Episode Calendar", detail: "Choose where to save air dates") {
-                AnyView(NovaCalendarSettingsView(calService: .shared))
-            }
-        ]))
+        tools.append(Category(id: "calendar", icon: "calendar", color: Theme.Colors.iconGraphite,
+                              title: "Episode Calendar", detail: "Choose where to save air dates") {
+            AnyView(NovaCalendarSettingsView(calService: .shared))
+        })
         #endif
+        groups.append(CategoryGroup(header: "Viewing Tools", items: tools))
 
-        #if !os(macOS)
-        groups.append(CategoryGroup(header: "Testing", items: [
-            Category(id: "qa", icon: "checkmark.seal.fill", color: Theme.Colors.iconGraphite,
-                     title: "Quality Assurance", detail: "Off by default") {
-                AnyView(UnifiedQASettingsView())
-            }
-        ]))
-
-        #endif
-
-        // Sync & system.
         var system: [Category] = []
-        if !settings.guestMode {
-            system.append(Category(id: "backup", icon: "icloud.fill", color: Theme.Colors.iconGraphite,
-                                   title: "iCloud Sync & Backup", detail: backupDetail) {
-                AnyView(BackupView())
-            })
-        }
+        #if !os(macOS)
+        system.append(Category(id: "qa", icon: "checkmark.seal.fill", color: Theme.Colors.iconGraphite,
+                               title: "Quality Assurance", detail: "Off by default") {
+            AnyView(UnifiedQASettingsView())
+        })
+        #endif
         system.append(Category(id: "advanced", icon: "gearshape.2.fill", color: Theme.Colors.iconGraphite, title: "Advanced") {
             AnyView(SettingsScreen(title: "Advanced") { AdvancedSettingsContent() })
         })
         system.append(Category(id: "privacy", icon: "hand.raised.fill", color: Theme.Colors.iconGraphite, title: "Privacy & Legal") {
             AnyView(SettingsScreen(title: "Privacy & Legal") { PrivacyLegalSettingsContent() })
         })
-        groups.append(CategoryGroup(header: "Data & Support", items: system))
+        groups.append(CategoryGroup(header: "Privacy & Support", items: system))
 
         return groups
     }
@@ -397,10 +527,12 @@ struct SettingsView: View {
         accountsDetail == "Set up" ? Theme.Colors.textTertiary : Theme.Colors.success
     }
 
+    #endif
+
     private var backupDetail: String {
         if let date = BackupManager.shared.lastBackupDate {
             return "Last: \(date.mediumDateTimeText)"
         }
-        return "Settings, profiles, keys & add-ons"
+        return "Back up, share, or restore your setup"
     }
 }

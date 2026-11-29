@@ -34,27 +34,77 @@ enum LibraryMutationPolicy {
                             mediaServerItemID: item.metadata.mediaServerItemID)
     }
 
-    static func merged(_ incoming: MediaItem, preserving existing: MediaItem) -> MediaItem {
-        var updated = incoming
+    /// Display identity shared by Home, library grouping and tvOS poster IDs.
+    /// A name alone cannot prove two series are the same work.
+    static func visibleIdentity(_ item: MediaItem) -> String {
+        let kind = item.isSeries ? "series" : "movie"
+        if let contentID = item.contentID, !contentID.stableKey.hasPrefix("unknown:") {
+            return "\(kind):\(contentID.type.rawValue):\(contentID.stableKey)"
+        }
+        if item.isSeries, item.episode == nil,
+           let server = item.metadata.mediaServerID,
+           let sourceID = item.metadata.mediaServerItemID, !sourceID.isEmpty {
+            return "series:server:\(server):\(sourceID)"
+        }
+        let url = item.playbackURL.absoluteString
+        if !item.isSeries, !url.isEmpty,
+           item.playbackURL.scheme != "nova", item.playbackURL.scheme != "nova-tracker" {
+            return "movie:source:\(item.sourceType.rawValue):\(url)"
+        }
+        return "item:\(item.id)"
+    }
+
+    static func safeMergeKey(_ item: MediaItem) -> String {
+        let key = item.contentKey
+        // Keep legacy collection keys stable while refusing to merge by an
+        // inferred title or series name during new imports/reconciliation.
+        if key.hasPrefix("title:") || key.hasPrefix("series:") { return "item:\(item.id)" }
+        if key.hasPrefix("imdb:"), let type = item.contentID?.type {
+            return "\(type.rawValue):\(key)"
+        }
+        return key
+    }
+
+    static func merged(_ incoming: MediaItem, preserving existing: MediaItem,
+                       refreshingSource: Bool = false) -> MediaItem {
+        // An import can discover a copy without taking authority over the
+        // viewer's title, source, progress, subtitle choices, or local metadata.
+        var updated = refreshingSource ? incoming : existing
         updated.id = existing.id
         updated.isFavorite = existing.isFavorite
         updated.addedDate = existing.addedDate
         updated.lastPlayedPosition = existing.lastPlayedPosition
         updated.lastPlayedDate = existing.lastPlayedDate
-        updated.duration = MediaReliabilityPolicy.validDuration(incoming.duration) ?? existing.duration
+        updated.playbackRevision = existing.playbackRevision
+        updated.duration = refreshingSource
+            ? (MediaReliabilityPolicy.validDuration(incoming.duration) ?? existing.duration)
+            : (MediaReliabilityPolicy.validDuration(existing.duration) ?? incoming.duration)
         updated.subtitleOffset = existing.subtitleOffset
         updated.tags = existing.tags
         updated.isHidden = existing.isHidden
-        updated.legalAccessConfirmed = existing.legalAccessConfirmed || incoming.legalAccessConfirmed
-        if updated.posterURL == nil { updated.posterURL = existing.posterURL }
-        if updated.backdropURL == nil { updated.backdropURL = existing.backdropURL }
-        if updated.subtitles.isEmpty { updated.subtitles = existing.subtitles }
-        if updated.skipSegments.isEmpty { updated.skipSegments = existing.skipSegments }
+        updated.legalAccessConfirmed = existing.legalAccessConfirmed
+        if updated.posterURL == nil { updated.posterURL = refreshingSource ? existing.posterURL : incoming.posterURL }
+        if updated.backdropURL == nil { updated.backdropURL = refreshingSource ? existing.backdropURL : incoming.backdropURL }
+        if updated.subtitles.isEmpty { updated.subtitles = refreshingSource ? existing.subtitles : incoming.subtitles }
+        if updated.skipSegments.isEmpty { updated.skipSegments = refreshingSource ? existing.skipSegments : incoming.skipSegments }
+        if !refreshingSource {
+            if updated.title.isEmpty { updated.title = incoming.title }
+            if updated.contentID == nil { updated.contentID = incoming.contentID }
+            if updated.episode == nil { updated.episode = incoming.episode }
+            if updated.seriesTitle == nil { updated.seriesTitle = incoming.seriesTitle }
+            if updated.metadata.filename == nil { updated.metadata.filename = incoming.metadata.filename }
+            if updated.metadata.fileSize == nil { updated.metadata.fileSize = incoming.metadata.fileSize }
+            if updated.metadata.codec == nil { updated.metadata.codec = incoming.metadata.codec }
+            if updated.metadata.resolution == nil { updated.metadata.resolution = incoming.metadata.resolution }
+            if updated.metadata.year == nil { updated.metadata.year = incoming.metadata.year }
+        }
 
-        let primary = location(incoming)
+        let primary = location(updated)
         // Prefer newly refreshed alternate URLs over stale copies with the same server identity.
         var seen: Set<String> = [primary.identity]
-        updated.alternateSources = (incoming.alternateSources + [location(existing)] + existing.alternateSources)
+        updated.alternateSources = (refreshingSource
+            ? incoming.alternateSources + [location(existing)] + existing.alternateSources
+            : incoming.alternateSources + existing.alternateSources + [location(incoming)])
             .filter { seen.insert($0.identity).inserted }
         return updated
     }
@@ -63,11 +113,11 @@ enum LibraryMutationPolicy {
     static func adding(_ incoming: [MediaItem], to existing: [MediaItem]) -> [MediaItem] {
         var result = existing
         var positions: [String: Int] = [:]
-        for (index, item) in result.enumerated() where positions[item.contentKey] == nil { positions[item.contentKey] = index }
+        for (index, item) in result.enumerated() where positions[safeMergeKey(item)] == nil { positions[safeMergeKey(item)] = index }
         var appended = 0
         for item in incoming {
-            if let index = positions[item.contentKey] { result[index] = merged(item, preserving: result[index]) }
-            else { positions[item.contentKey] = result.count; result.append(item); appended += 1 }
+            if let index = positions[safeMergeKey(item)] { result[index] = merged(item, preserving: result[index]) }
+            else { positions[safeMergeKey(item)] = result.count; result.append(item); appended += 1 }
         }
         // Match single-add insertion semantics: the final newly added title leads.
         return Array(result.suffix(appended).reversed()) + result.dropLast(appended)
@@ -95,24 +145,25 @@ enum LibraryMutationPolicy {
         var positions: [String: Int] = [:]
         var nativePositions: [String: Int] = [:]
         for (index, item) in result.enumerated() {
-            if positions[item.contentKey] == nil { positions[item.contentKey] = index }
+            if positions[safeMergeKey(item)] == nil { positions[safeMergeKey(item)] = index }
             for source in [location(item)] + item.alternateSources where source.mediaServerID == connectionID {
                 nativePositions[source.identity] = index
             }
         }
         var renamed: [String: String] = [:]
         for item in incoming {
-            if let index = nativePositions[location(item).identity] ?? positions[item.contentKey] {
+            if let index = nativePositions[location(item).identity] ?? positions[safeMergeKey(item)] {
                 let oldKey = result[index].contentKey
-                result[index] = merged(item, preserving: result[index])
+                let oldMergeKey = safeMergeKey(result[index])
+                result[index] = merged(item, preserving: result[index], refreshingSource: true)
                 if oldKey != item.contentKey {
                     renamed[oldKey] = item.contentKey
-                    if positions[oldKey] == index { positions.removeValue(forKey: oldKey) }
+                    if positions[oldMergeKey] == index { positions.removeValue(forKey: oldMergeKey) }
                 }
-                positions[item.contentKey] = index
+                positions[safeMergeKey(item)] = index
                 nativePositions[location(item).identity] = index
             } else {
-                positions[item.contentKey] = result.count
+                positions[safeMergeKey(item)] = result.count
                 nativePositions[location(item).identity] = result.count
                 result.append(item)
             }
@@ -146,9 +197,48 @@ enum LibraryMutationPolicy {
         let type = item.isSeries ? "series" : (item.sourceType == .liveTV ? "tv" : "movie")
         if let imdb = item.contentID?.imdb, !imdb.isEmpty { return "\(type):imdb:\(imdb)" }
         if let tmdb = item.contentID?.tmdb, tmdb > 0 { return "\(type):tmdb:\(tmdb)" }
-        let title = item.title.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
-        // Blank titles provide no evidence of a match.
-        guard !title.isEmpty else { return "item:\(item.id)" }
-        return "\(type):title:\(title):\(item.metadata.year.map(String.init) ?? "?")"
+        // A matching title/year is not stable identity. Leave unmatched copies
+        // individually selectable instead of offering a false duplicate merge.
+        return "item:\(item.id)"
+    }
+}
+
+/// Saved source capability only. A catalog placeholder is never availability.
+enum TrackerSourceAvailability {
+    static func labels(for title: CatalogItem, items: [MediaItem],
+                       smbShareIDs: Set<UUID>, serverIDs: Set<UUID>) -> [String] {
+        let matches = items.filter {
+            $0.contentID?.stableKey == title.contentID.stableKey &&
+            $0.contentID?.type == title.contentID.type
+        }
+        return Array(Set(matches.flatMap { item -> [String] in
+            let sources = [LibraryMutationPolicy.location(item)] + item.alternateSources
+            return sources.compactMap { source in
+                guard source.playbackURL.scheme != "nova",
+                      source.playbackURL.scheme != "nova-tracker" else { return nil }
+                switch source.sourceType {
+                case .directURL:
+                    return ["http", "https", "file"].contains(source.playbackURL.scheme ?? "")
+                        ? source.sourceType.displayName : nil
+                case .smb:
+                    return item.metadata.smbShareID.map {
+                        smbShareIDs.contains($0) ? source.sourceType.displayName : nil
+                    } ?? nil
+                case .jellyfin, .plex, .emby:
+                    return source.mediaServerID.map {
+                        serverIDs.contains($0) ? source.sourceType.displayName : nil
+                    } ?? nil
+                default:
+                    return nil
+                }
+            }
+        })).sorted()
+    }
+}
+
+extension MediaItem {
+    /// Used as the real tvOS Library ForEach identity and its stable sort tie.
+    var tvLibraryDisplayID: String {
+        isSeries ? LibraryMutationPolicy.visibleIdentity(self) : id.uuidString
     }
 }

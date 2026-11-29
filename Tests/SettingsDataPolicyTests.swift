@@ -87,4 +87,33 @@ final class SettingsDataPolicyTests: XCTestCase {
         XCTAssertEqual(SettingsDataPolicy.cloudPreferenceKey(for: "reco.feedback.v1"), "cloud.reco.feedback.v1")
         XCTAssertEqual(SettingsDataPolicy.localPreferenceKey(for: "cloud.reco.feedback.v1"), "reco.feedback.v1")
     }
+    func testPortableAIHintIsSnapshotOnlyAndRespectsPreferenceDeletion() {
+        let hint = NovaPortableAISettings.preferenceKey
+        for key in [hint, "ai.provider.v1", "ai.workerURL", "settings.safeMode"] {
+            XCTAssertNil(SettingsDataPolicy.domain(for: key))
+        }
+        XCTAssertEqual(SettingsDataPolicy.snapshotDomain(for: hint), .preferences)
+        var snapshot = BackupSnapshot()
+        snapshot.settings[hint] = .string("chatGPT")
+        XCTAssertEqual(SettingsDataPolicy.sanitizeSnapshot(snapshot, deletedAt: [:], paused: []).settings[hint],
+                       .string("chatGPT"))
+        XCTAssertNil(SettingsDataPolicy.sanitizeSnapshot(snapshot, deletedAt: [.preferences: 100], paused: []).settings[hint])
+        XCTAssertNil(SettingsDataPolicy.sanitizeSnapshot(snapshot, deletedAt: [:], paused: [.preferences]).settings[hint])
+    }
+
+    func testPausedCloudMirrorPreservesHintButNeverRepublishesLegacyAISecrets() {
+        var prior = BackupSnapshot()
+        prior.settings["ai.provider.v1"] = .string("worker")
+        prior.settings["ai.workerURL"] = .string("https://private.example")
+        prior.secrets["worker.token"] = "legacy-worker"
+        var current = BackupSnapshot()
+        current.settings[NovaPortableAISettings.preferenceKey] = .string("local")
+        current.secrets["worker.token"] = "current-worker"
+        current.secrets["smb.00000000-0000-0000-0000-000000000001"] = "synthetic-smb"
+        let result = SettingsDataPolicy.preservingPausedCategories(in: current, previous: prior,
+                                                                  paused: [.preferences])
+        XCTAssertEqual(result.settings, [NovaPortableAISettings.preferenceKey: .string("worker")])
+        XCTAssertEqual(result.secrets, ["smb.00000000-0000-0000-0000-000000000001": "synthetic-smb"])
+    }
+
 }

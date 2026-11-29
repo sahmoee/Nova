@@ -9,6 +9,8 @@
 import SwiftUI
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 #if os(iOS)
 import UniformTypeIdentifiers
@@ -19,6 +21,11 @@ private extension UTType {
 #endif
 
 struct BackupView: View {
+    private let initialShareCode: String?
+    init(initialShareCode: String? = nil) { self.initialShareCode = initialShareCode }
+    @State private var incomingShareCode: String?
+    @State private var reviewedIncomingLink = false
+    @AppStorage(NovaPortableAISettings.preferenceKey) private var pendingSharedAI = ""
     @EnvironmentObject private var env: AppEnvironment
     @StateObject private var backup = BackupManager.shared
 
@@ -60,9 +67,25 @@ struct BackupView: View {
                     .screenTitleStyle()
                     .foregroundStyle(Theme.Colors.textPrimary)
 
-                Text("Keep profiles, preferences, sources, add-ons, logins, and API keys in your private iCloud container. Nova also uses iCloud Keychain for supported credentials and restores the newest setup on your other devices.")
+                Text("Keep profiles, preferences, sources, add-ons, logins, and API keys in your private iCloud container. Nova restores the newest setup on your other devices. AI suggestions carry over; AI sign-ins and custom services stay on each device.")
                     .font(.appFont(19))
                     .foregroundStyle(Theme.Colors.textSecondary)
+
+                if pendingSharedAI == AIProvider.worker.rawValue {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                        Label("Nova AI came with this setup", systemImage: "sparkles")
+                            .font(Theme.Font.sectionTitle())
+                        Text("Enter your family code to enable Nova AI. It’s separate from your setup backup.")
+                            .foregroundStyle(Theme.Colors.textSecondary)
+                        NavigationLink {
+                            AISearchSettingsView()
+                        } label: {
+                            Label("Set up Nova AI", systemImage: "sparkles")
+                        }
+                        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                        .frame(maxWidth: Theme.isCompact ? .infinity : 360)
+                    }
+                }
 
                 // Status card.
                 VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
@@ -135,7 +158,7 @@ struct BackupView: View {
                 Text("Share with a Code")
                     .font(Theme.Font.sectionTitle())
                     .foregroundStyle(Theme.Colors.textPrimary)
-                Text("Create a short code that another person can enter to restore your setup — no file to send. You choose what goes in, exactly like a snapshot file. Codes expire automatically after 7 days.")
+                Text("Create a single-use code or link for one person. Make a fresh code for each recipient, or share a setup file if several people need a copy. Codes expire after 7 days. Including Preferences lets the recipient turn on Nova AI without your token or login.")
                     .font(.appFont(17))
                     .foregroundStyle(Theme.Colors.textSecondary)
 
@@ -154,11 +177,11 @@ struct BackupView: View {
                     .frame(maxWidth: Theme.isCompact ? .infinity : 360)
                     .disabled(isFetchingCode)
 
-                    Text("Codes are shared through your own Cloudflare Worker. Only share a code that includes logins with people you trust.")
+                    Text("Current codes use Nova’s encrypted sharing service, independently of your AI setup. For an older self-hosted code, ask the sender to make a new code or use a file.")
                         .font(.appFont(14))
                         .foregroundStyle(Theme.Colors.textTertiary)
                 } else {
-                    Text("Add your Cloudflare Worker URL in Settings ▸ AI Search to enable code sharing.")
+                    Text("Nova’s code-sharing address is unavailable. You can still use a snapshot file.")
                         .font(.appFont(15))
                         .foregroundStyle(Theme.Colors.textTertiary)
                 }
@@ -246,15 +269,37 @@ struct BackupView: View {
         }
         // Show the generated share code with a Copy action.
         .alert("Your Share Code", isPresented: $showShareCodeResult) {
-            #if os(iOS)
+            #if os(iOS) || os(macOS)
             Button("Copy Code") {
-                UIPasteboard.general.string = shareCode
-                ToastCenter.shared.show("Code copied", systemImage: "doc.on.doc")
+                if let shareCode { copySetupText(shareCode, label: "Code copied") }
+            }
+            Button("Copy Setup Link") {
+                guard let shareCode, let url = DeepLink.setupURL(for: shareCode) else { return }
+                copySetupText(url.absoluteString, label: "Setup link copied")
             }
             #endif
             Button("Done", role: .cancel) {}
         } message: {
             Text(shareCodeMessage)
+        }
+        .onAppear {
+            if !reviewedIncomingLink, let initialShareCode {
+                reviewedIncomingLink = true
+                incomingShareCode = initialShareCode
+            }
+        }
+        .alert("Review this Nova setup?", isPresented: Binding(
+            get: { incomingShareCode != nil },
+            set: { if !$0 { incomingShareCode = nil } }
+        )) {
+            Button("Look Up Setup") {
+                guard let code = incomingShareCode else { return }
+                incomingShareCode = nil
+                Task { await fetchCode(code) }
+            }
+            Button("Cancel", role: .cancel) { incomingShareCode = nil }
+        } message: {
+            Text("Only continue if you trust the sender. This uses the single-use code and lets you review what to restore.")
         }
         // Enter a code to restore from someone else. A dedicated sheet rather than an
         // alert-hosted TextField: tvOS does not support interactive text fields inside
@@ -332,7 +377,7 @@ struct BackupView: View {
         }
         // URL entry for restoring from a link.
         .alert("Restore from a Link", isPresented: $showURLEntry) {
-            TextField("https://example.com/backup.nova", text: $urlText)
+            TextField("Nova setup link or snapshot URL", text: $urlText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("Download") {
@@ -342,7 +387,7 @@ struct BackupView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Paste a direct link to a Nova snapshot file.")
+            Text("Paste a Nova setup link or a direct link to a snapshot file.")
         }
         #endif
     }
@@ -351,6 +396,10 @@ struct BackupView: View {
     /// Downloads a snapshot from a URL, inspects its contents, and opens the restore
     /// picker so the user chooses what to apply.
     private func downloadAndPrepare(_ url: URL) async {
+        if let code = DeepLink.setupCode(from: url) {
+            incomingShareCode = code
+            return
+        }
         isDownloading = true
         defer { isDownloading = false }
         guard let data = await backup.downloadSnapshot(from: url),
@@ -365,10 +414,22 @@ struct BackupView: View {
     }
     #endif
 
+    #if os(iOS) || os(macOS)
+    private func copySetupText(_ value: String, label: String) {
+        #if os(iOS)
+        UIPasteboard.general.string = value
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        #endif
+        ToastCenter.shared.show(label, systemImage: "doc.on.doc")
+    }
+    #endif
+
     /// Message shown in the share-code result alert, including expiry.
     private var shareCodeMessage: String {
         guard let code = shareCode else { return "" }
-        var msg = "Share this code with the other person:\n\n\(code)\n\nIt includes the decryption key, so treat it like a password. They enter it under Restore from a Code."
+        var msg = "Share this single-use code with one person:\n\n\(code)\n\nIt includes the decryption key, so treat it like a password. They enter it under Restore from a Code."
         if let exp = shareCodeExpiry {
             msg += "\n\nExpires \(dateText(exp))."
         }

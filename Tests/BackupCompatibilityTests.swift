@@ -59,4 +59,57 @@ final class BackupCompatibilityTests: XCTestCase {
         XCTAssertNil(DeepLink.parse(try XCTUnwrap(URL(string: "astra://library"))))
         XCTAssertNil(DeepLink.parse(try XCTUnwrap(URL(string: "frametv://settings/sources"))))
     }
+    func testLegacyAISetupBecomesHintWithoutTransferringSessionOrEndpoint() throws {
+        var original = BackupSnapshot()
+        original.settings = [
+            "ai.provider.v1": .string("worker"),
+            "ai.workerURL": .string("https://private.example/nova"),
+            "ai.chatgpt.welcomeShown.v1": .bool(true),
+            "chatgpt.local.logout.tombstone.v1": .bool(false),
+            "settings.safeMode": .bool(false),
+            "player.returnURL": .string("nova://library")
+        ]
+        original.secrets = [
+            "worker.token": "fake-worker-secret",
+            "chatgpt.registration.local.v1": "fake-registration",
+            "chatgpt.host.local.v1": "fake-host",
+            "unknown.token": "fake-unknown",
+            "trakt.accessToken": "synthetic-trakt"
+        ]
+
+        let decoded = try BackupCompatibility.decode(JSONEncoder().encode(original))
+        XCTAssertEqual(decoded.snapshot.settings, [
+            NovaPortableAISettings.preferenceKey: .string("worker"),
+            "player.returnURL": .string("nova://library")
+        ])
+        XCTAssertEqual(decoded.snapshot.secrets, ["trakt.accessToken": "synthetic-trakt"])
+        let bytes = try JSONEncoder().encode(decoded.snapshot)
+        let text = String(decoding: bytes, as: UTF8.self)
+        XCTAssertFalse(text.contains("private.example"))
+        XCTAssertFalse(text.contains("fake-"))
+        XCTAssertEqual(try BackupCompatibility.decode(bytes).snapshot, decoded.snapshot)
+    }
+
+    func testNewHintCannotContainAnyCustomAddressOrActivationState() throws {
+        let hint = NovaPortableAISettings.preferenceKey
+        var snapshot = BackupSnapshot()
+        snapshot.settings = [hint: .string("https://custom.example/nova"),
+                             "ai.provider.v1": .string("chatGPT")]
+        XCTAssertTrue(try BackupCompatibility.decode(JSONEncoder().encode(snapshot)).snapshot.settings.isEmpty)
+        for choice in ["local", "worker", "chatGPT"] {
+            snapshot.settings[hint] = .string(choice)
+            XCTAssertEqual(try BackupCompatibility.decode(JSONEncoder().encode(snapshot)).snapshot.settings,
+                           [hint: .string(choice)])
+        }
+    }
+
+    func testLegacyEndpointWithoutProviderConvertsToWorkerSuggestionOnly() throws {
+        var snapshot = BackupSnapshot()
+        snapshot.settings["ai.workerURL"] = .string("https://custom.example/nova")
+        XCTAssertEqual(try BackupCompatibility.decode(JSONEncoder().encode(snapshot)).snapshot.settings,
+                       [NovaPortableAISettings.preferenceKey: .string("worker")])
+        snapshot.settings["ai.workerURL"] = .string("https://user:password@custom.example/nova")
+        XCTAssertTrue(try BackupCompatibility.decode(JSONEncoder().encode(snapshot)).snapshot.settings.isEmpty)
+    }
+
 }

@@ -14,7 +14,7 @@ enum QAAppSetup {
         QA.configure(QAConfiguration(
             source:           "nova-app",
             ticketPrefix:     "NVA",
-            workerBaseURL:    "https://worker.sowensstudios.com",
+            workerBaseURL:    "https://api.sowensstudios.com/_unified",
             appName:          "Nova",
             version:          version,
             buildNumber:      build,
@@ -30,10 +30,8 @@ enum QAAppSetup {
 
     @MainActor
     static func attachBubble(to scene: UIWindowScene) {
-#if DEBUG
         QAFloatingButtonWindow.attach(to: scene)
         QABackgroundRunner.shared.start()
-#endif
     }
 }
 

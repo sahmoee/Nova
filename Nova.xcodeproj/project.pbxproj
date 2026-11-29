@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A57A7A000000000000000008 /* TopShelfProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = A57A7A000000000000000003 /* TopShelfProvider.swift */; };
+		A57A7A000000000000000009 /* TopShelfPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A57A7A000000000000000004 /* TopShelfPolicy.swift */; };
+		A57A7A00000000000000000A /* TopShelfPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A57A7A000000000000000004 /* TopShelfPolicy.swift */; };
+		A57A7A00000000000000000B /* WidgetShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E6B8309B22416370BC7095A /* WidgetShared.swift */; };
+		A57A7A00000000000000000D /* NovaTopShelf.appex in Embed Top Shelf Extension */ = {isa = PBXBuildFile; fileRef = A57A7A000000000000000002 /* NovaTopShelf.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		0144A47C7E7A4177992C406E /* GuestModeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2835FF8A9D0C4E3295CF4244 /* GuestModeView.swift */; };
 		016D44CEC3A625BC31EC4D33 /* CollectionPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0CB13C2E1D3A27BA21C7FB5 /* CollectionPickerSheet.swift */; };
 		01C7A4EA1C34CC9696E7DB84 /* DuplicatesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4974EDA4C5B58142AA007C8D /* DuplicatesView.swift */; };
@@ -695,9 +700,25 @@
 		036531D35D22DAF33A99911E /* Assets-iOS.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C414BCD1EBD70925A4A75CB7 /* Assets-iOS.xcassets */; };
 		04046B6B0E801794FFD28727 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AF41B11CE4EBEC31FA17F6A8 /* PrivacyInfo.xcprivacy */; };
 		68FAF2E534458AE7B5C537E5 /* AMSMB2 in Embed Frameworks */ = {isa = PBXBuildFile; productRef = 2A403953AB5A80818C1A6899 /* AMSMB2 */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		9D738CCE6167BE308821AACD /* ChatGPTSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E1CCC88BB22F4E966D3F89D /* ChatGPTSession.swift */; };
+		87E5F45C1335F8250CEB3841 /* ChatGPTSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E1CCC88BB22F4E966D3F89D /* ChatGPTSession.swift */; };
+		E03201EB9E084D56353776DD /* ChatGPTSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E1CCC88BB22F4E966D3F89D /* ChatGPTSession.swift */; };
+		0E23B4C433316166480C3457 /* ChatGPTAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 006269609003A9E5E65D2F40 /* ChatGPTAuthorization.swift */; };
+		EF5873A6874AF0A0C0F335B0 /* ChatGPTAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 006269609003A9E5E65D2F40 /* ChatGPTAuthorization.swift */; };
+		B089B20FBDF532858DF43A0F /* ChatGPTAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 006269609003A9E5E65D2F40 /* ChatGPTAuthorization.swift */; };
+		AD10360C24893BC2C53100A9 /* ChatGPTInferenceClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D01F81870873728CD241A5A /* ChatGPTInferenceClient.swift */; };
+		068B54B44603A9FE07BA3C05 /* ChatGPTInferenceClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D01F81870873728CD241A5A /* ChatGPTInferenceClient.swift */; };
+		C3172AF78760665521C45DBF /* ChatGPTInferenceClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D01F81870873728CD241A5A /* ChatGPTInferenceClient.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		A57A7A00000000000000000F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 174A093B2797EF63BBAFD724 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A57A7A000000000000000001;
+			remoteInfo = NovaTopShelf;
+		};
 		7B36E4B92FF4425500D796FA /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 174A093B2797EF63BBAFD724 /* Project object */;
@@ -715,6 +736,17 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
+		A57A7A00000000000000000E /* Embed Top Shelf Extension */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				A57A7A00000000000000000D /* NovaTopShelf.appex in Embed Top Shelf Extension */,
+			);
+			name = "Embed Top Shelf Extension";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		2DC4EB4DF6A3225C30092C4E /* Embed Frameworks */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
@@ -762,6 +794,11 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A57A7A000000000000000002 /* NovaTopShelf.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NovaTopShelf.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A57A7A000000000000000003 /* TopShelfProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TopShelfProvider.swift; sourceTree = "<group>"; };
+		A57A7A000000000000000004 /* TopShelfPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TopShelfPolicy.swift; sourceTree = "<group>"; };
+		A57A7A000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A57A7A000000000000000006 /* NovaTopShelf.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NovaTopShelf.entitlements; sourceTree = "<group>"; };
 		0018B4468D814440B24504E5 /* FixMatchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../Views/Library/FixMatchView.swift; sourceTree = "<group>"; };
 		01343E017C42B6492DAB5600 /* SubtitlePickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitlePickerView.swift; sourceTree = "<group>"; };
 		02CE2BC66986B738CE05444C /* StreamResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamResolver.swift; sourceTree = "<group>"; };
@@ -998,6 +1035,9 @@
 		9A08C91520261001CB120000 /* NovaChapterBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Nova/Views/Player/NovaChapterBar.swift"; sourceTree = SOURCE_ROOT; };
 		9A08C91520261001CB120001 /* NovaEpisodeCalendar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Nova/Services/NovaEpisodeCalendar.swift"; sourceTree = SOURCE_ROOT; };
 		6235289D4C72E727ABA1075A /* Nova.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Nova.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4E1CCC88BB22F4E966D3F89D /* ChatGPTSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatGPTSession.swift; sourceTree = "<group>"; };
+		006269609003A9E5E65D2F40 /* ChatGPTAuthorization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatGPTAuthorization.swift; sourceTree = "<group>"; };
+		4D01F81870873728CD241A5A /* ChatGPTInferenceClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatGPTInferenceClient.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -1089,6 +1129,17 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		A57A7A000000000000000007 /* NovaTopShelf */ = {
+			isa = PBXGroup;
+			children = (
+				A57A7A000000000000000003 /* TopShelfProvider.swift */,
+				A57A7A000000000000000004 /* TopShelfPolicy.swift */,
+				A57A7A000000000000000005 /* Info.plist */,
+				A57A7A000000000000000006 /* NovaTopShelf.entitlements */,
+			);
+			path = NovaTopShelf;
+			sourceTree = "<group>";
+		};
 		11A8637C3344AD63F05ED116 /* Components */ = {
 			isa = PBXGroup;
 			children = (
@@ -1255,6 +1306,7 @@
 				47F79402BB28EE3F82626E35 /* Nova.app */,
 				6235289D4C72E727ABA1075A /* Nova.app */,
 				7B36E4AC2FF4425300D796FA /* NovaWidgetsExtension.appex */,
+				A57A7A000000000000000002 /* NovaTopShelf.appex */,
 				A57A00000000000000000002 /* NovaTests.xctest */,
 			);
 			name = Products;
@@ -1267,6 +1319,7 @@
 				F916426229C31403C0DE7849 /* Nova */,
 				A57A00000000000000000001 /* Tests */,
 				7B36E4AF2FF4425300D796FA /* NovaWidgets */,
+				A57A7A000000000000000007 /* NovaTopShelf */,
 				7B36E4912FF440ED00D796FA /* Frameworks */,
 				91BC47345339F429878D36A4 /* Products */,
 			);
@@ -1301,6 +1354,9 @@
 				6122BA970E51E538E4BDEAAD /* WatchNightStore.swift */,
 				7BDF1BE62FF90387009C7888 /* LibraryEnricher.swift */,
 				6FD4EF5722F87AAD4A2BB4BC /* AISearchService.swift */,
+				4D01F81870873728CD241A5A /* ChatGPTInferenceClient.swift */,
+				006269609003A9E5E65D2F40 /* ChatGPTAuthorization.swift */,
+				4E1CCC88BB22F4E966D3F89D /* ChatGPTSession.swift */,
 				744ED6AB3E35952BC5C636AA /* AccentManager.swift */,
 				3113BC855DAFD76F714E502E /* AddonStore.swift */,
 				1FC301D6F2541CF2DFF3E673 /* AppConfig.swift */,
@@ -1496,6 +1552,22 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		A57A7A000000000000000001 /* NovaTopShelf */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A57A7A000000000000000013 /* Build configuration list for PBXNativeTarget "NovaTopShelf" */;
+			buildPhases = (
+				A57A7A00000000000000000C /* Sources */,
+				A57A7A000000000000000014 /* Stamp QA build number */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NovaTopShelf;
+			productName = NovaTopShelf;
+			productReference = A57A7A000000000000000002 /* NovaTopShelf.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		4DCF8737B17BB9BA373F67F4 /* Nova-tvOS */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 25A67C179FF2112F2E3475D5 /* Build configuration list for PBXNativeTarget "Nova-tvOS" */;
@@ -1504,11 +1576,13 @@
 				25B3589A1BE4D6D60DCBB9A0 /* Frameworks */,
 				BF1FBEBC050A52374B144EB8 /* Resources */,
 				2DC4EB4DF6A3225C30092C4E /* Embed Frameworks */,
+				A57A7A00000000000000000E /* Embed Top Shelf Extension */,
 				51414255494C440000000001 /* Stamp QA build number */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A57A7A000000000000000010 /* PBXTargetDependency */,
 			);
 			name = "Nova-tvOS";
 			packageProductDependencies = (
@@ -1664,6 +1738,7 @@
 			projectRoot = "";
 			targets = (
 				4DCF8737B17BB9BA373F67F4 /* Nova-tvOS */,
+				A57A7A000000000000000001 /* NovaTopShelf */,
 				97119EBDC41CCAA9F66844E0 /* Nova-iOS */,
 				C04F1A771C195D96E1560166 /* Nova-macOS */,
 				7B36E4AB2FF4425300D796FA /* NovaWidgetsExtension */,
@@ -1812,9 +1887,38 @@
 			shellScript = "set -eu\n/usr/bin/python3 \"$SRCROOT/scripts/qa_build_number.py\" --stamp-product \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\" --reservation-dir \"$PROJECT_TEMP_DIR\"\n";
 			showEnvVarsInLog = 0;
 		};
+		A57A7A000000000000000014 /* Stamp QA build number */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+				"$(PROJECT_TEMP_DIR)/qa-build-number",
+				"$(SRCROOT)/scripts/qa_build_number.py",
+			);
+			name = "Stamp QA build number";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/usr/bin/python3 \"$SRCROOT/scripts/qa_build_number.py\" --stamp-product \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\" --reservation-dir \"$PROJECT_TEMP_DIR\"\n";
+			showEnvVarsInLog = 0;
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		A57A7A00000000000000000C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A57A7A000000000000000008 /* TopShelfProvider.swift in Sources */,
+				A57A7A000000000000000009 /* TopShelfPolicy.swift in Sources */,
+				A57A7A00000000000000000B /* WidgetShared.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		7B36E4A82FF4425300D796FA /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -1834,6 +1938,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A57A7A00000000000000000A /* TopShelfPolicy.swift in Sources */,
 				C0DE5A000000000000000001 /* BookmarkStore.swift in Sources */,
 				C0DE5A000000000000000002 /* SleepTimer.swift in Sources */,
 				C0DE5A000000000000000003 /* SpeedControl.swift in Sources */,
@@ -1896,6 +2001,9 @@
 				8A4870198A410405094B2880 /* SourceType.swift in Sources */,
 				B2F2A47BE4BD83F0B1F6A18E /* StreamModels.swift in Sources */,
 				10B29F9FD6404C2805C5501B /* AISearchService.swift in Sources */,
+				AD10360C24893BC2C53100A9 /* ChatGPTInferenceClient.swift in Sources */,
+				0E23B4C433316166480C3457 /* ChatGPTAuthorization.swift in Sources */,
+				9D738CCE6167BE308821AACD /* ChatGPTSession.swift in Sources */,
 				F6ACDDB1BDDCEDFE2F2B3EEA /* AccentManager.swift in Sources */,
 				BCBD54F98906B4F665E1CE85 /* AddonStore.swift in Sources */,
 				907B0104A1AA205608EBD729 /* AppConfig.swift in Sources */,
@@ -2126,6 +2234,9 @@
 				6C06B7EDA0CE75625D74A6F8 /* SourceType.swift in Sources */,
 				3541381E61534003500F685F /* StreamModels.swift in Sources */,
 				EC5FDEFE1676EABD79B00EA0 /* AISearchService.swift in Sources */,
+				068B54B44603A9FE07BA3C05 /* ChatGPTInferenceClient.swift in Sources */,
+				EF5873A6874AF0A0C0F335B0 /* ChatGPTAuthorization.swift in Sources */,
+				87E5F45C1335F8250CEB3841 /* ChatGPTSession.swift in Sources */,
 				5FE1D8A523A4F4F2442F0669 /* AccentManager.swift in Sources */,
 				E4423BAEEDE0626B0124775D /* AddonStore.swift in Sources */,
 				86147A25A4557FA1DE897CD6 /* AppConfig.swift in Sources */,
@@ -2356,6 +2467,9 @@
 				DB82E8791941D61A19591E98 /* SourceType.swift in Sources */,
 				ABFAB8CCD5DD7F9D1CC4D86D /* StreamModels.swift in Sources */,
 				46B0FABA0CC7DE20DB26E897 /* AISearchService.swift in Sources */,
+				C3172AF78760665521C45DBF /* ChatGPTInferenceClient.swift in Sources */,
+				B089B20FBDF532858DF43A0F /* ChatGPTAuthorization.swift in Sources */,
+				E03201EB9E084D56353776DD /* ChatGPTSession.swift in Sources */,
 				B12326EF823E09BC6153159C /* AccentManager.swift in Sources */,
 				4C1FDA721125CD95DC1C844A /* AddonStore.swift in Sources */,
 				E2825646DFF150CA48D7C79F /* AppConfig.swift in Sources */,
@@ -2517,6 +2631,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		A57A7A000000000000000010 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A57A7A000000000000000001 /* NovaTopShelf */;
+			targetProxy = A57A7A00000000000000000F /* PBXContainerItemProxy */;
+		};
 		7B36E4BA2FF4425500D796FA /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			platformFilter = ios;
@@ -2531,6 +2650,50 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		A57A7A000000000000000011 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = NovaTopShelf/NovaTopShelf.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 43;
+				DEVELOPMENT_TEAM = 5DV5N49VG8;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = NovaTopShelf/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 1.7;
+				PRODUCT_BUNDLE_IDENTIFIER = com.nova.app.tvos.topshelf;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = appletvos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 26.0;
+			};
+			name = Debug;
+		};
+		A57A7A000000000000000012 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = NovaTopShelf/NovaTopShelf.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 43;
+				DEVELOPMENT_TEAM = 5DV5N49VG8;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = NovaTopShelf/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 1.7;
+				PRODUCT_BUNDLE_IDENTIFIER = com.nova.app.tvos.topshelf;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = appletvos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 26.0;
+			};
+			name = Release;
+		};
 		282290EA955F0AB4C8687E8A /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -2959,6 +3122,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		A57A7A000000000000000013 /* Build configuration list for PBXNativeTarget "NovaTopShelf" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A57A7A000000000000000011 /* Debug */,
+				A57A7A000000000000000012 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		25A67C179FF2112F2E3475D5 /* Build configuration list for PBXNativeTarget "Nova-tvOS" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

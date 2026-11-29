@@ -37,6 +37,7 @@ struct LibraryView: View {
     @State private var pendingRemovalItem: MediaItem?
     @State private var authenticatedSMBShareIDs: Set<UUID> = []
     @State private var checkingSMBAvailability = false
+    @ObservedObject private var smbShares = SMBSharesModel.shared
     @State private var historyHeroIndex = 0
     @State private var trackedWatching: [CatalogItem] = []
     @State private var trackedTVWatchlist: [CatalogItem] = []
@@ -140,7 +141,7 @@ struct LibraryView: View {
         Task {
             guard let shareID = item.metadata.smbShareID,
                   let path = item.metadata.smbPath,
-                  let share = loadSMBShares().first(where: { $0.id == shareID }) else {
+                  let share = smbShares.shares.first(where: { $0.id == shareID }) else {
                 ToastCenter.shared.show("This SMB item needs a connected library folder. Rescan the folder in Settings.")
                 return
             }
@@ -166,13 +167,6 @@ struct LibraryView: View {
         }
     }
 
-    private func loadSMBShares() -> [SMBShare] {
-        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-              let data = try? Data(contentsOf: support.appendingPathComponent("smb_shares.json")),
-              let shares = try? JSONDecoder().decode([SMBShare].self, from: data) else { return [] }
-        return shares
-    }
-
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
@@ -192,6 +186,23 @@ struct LibraryView: View {
 
                 #if os(tvOS)
                 tvLibraryLayout
+                #elseif os(macOS)
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    HStack {
+                        Spacer()
+                        optionsMenu
+                    }
+                    .padding(.horizontal, Theme.Spacing.edge)
+                    libraryQuickActions
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                            trackerRails
+                            libraryResultsContent(useReusableGrid: false)
+                        }
+                        .padding(.bottom, Theme.Spacing.xl)
+                    }
+                }
+                .navigationTitle("Library")
                 #else
                 if Theme.isCompact { compactMyNovaFeed } else { wideMyNovaLayout }
                 #endif
@@ -226,15 +237,15 @@ struct LibraryView: View {
                 ArtworkHeaderCoordinator.shared.select(first, in: .library)
             }
         }
-        .task {
-            await refreshSMBAvailability()
-            await loadTrackerRails()
-        }
+        .task { await loadTrackerRails() }
         .onReceive(NotificationCenter.default.publisher(for: NetworkConditionMonitor.networkRestored)) { _ in
             Task { await refreshSMBAvailability() }
         }
         .onReceive(CloudSync.shared.externalChange) { changedKeys in
-            guard changedKeys.contains("cloud.smbShares") || changedKeys.contains("cloud.libraryFolders") else { return }
+            guard changedKeys.contains("cloud.libraryFolders") else { return }
+            Task { await refreshSMBAvailability() }
+        }
+        .onChange(of: smbShares.shares, initial: true) { _, _ in
             Task { await refreshSMBAvailability() }
         }
         .onChange(of: profiles.activeProfileID) { _, _ in loadLibraryPrefs() }
@@ -937,13 +948,13 @@ struct LibraryView: View {
                 Theme.Colors.background
             ], startPoint: .top, endPoint: .bottom)
 
-            HStack(spacing: 9) {
+            CenteredScreenToolbar {
+                Color.clear.frame(width: 0, height: 0)
                 Text("Library")
                 .font(.appFont(Theme.isCompact ? 30 : 44, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-
-                Spacer(minLength: 8)
+                    .minimumScaleFactor(0.6)
 
                 optionsMenu
             }
@@ -980,17 +991,19 @@ struct LibraryView: View {
     @ViewBuilder
     private func historyHeroArtwork(_ item: MediaItem) -> some View {
         if let url = item.backdropURL ?? item.posterURL {
-            CachedAsyncImage(url: url, maxPixel: 1600) { image in
-                ZStack {
-                    image.resizable().aspectRatio(contentMode: .fill)
-                        .blur(radius: 20).scaleEffect(1.08)
-                    image.resizable().aspectRatio(contentMode: .fit)
+            GeometryReader { geometry in
+                CachedAsyncImage(url: url, maxPixel: 1600) { image in
+                    ZStack {
+                        image.resizable().aspectRatio(contentMode: .fill)
+                            .blur(radius: 20).scaleEffect(1.08)
+                        image.resizable().aspectRatio(contentMode: .fit)
+                    }
+                } placeholder: {
+                    Theme.Colors.backgroundElevated
                 }
-            } placeholder: {
-                Theme.Colors.backgroundElevated
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .clipped()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
             .accessibilityLabel("Recently watched: \(item.displayTitle)")
         } else {
             LinearGradient(colors: [Theme.Colors.cardElevated, Theme.Colors.background],
@@ -1430,10 +1443,14 @@ struct LibraryView: View {
     private func refreshSMBAvailability() async {
         guard !checkingSMBAvailability else { return }
         checkingSMBAvailability = true
-        defer { checkingSMBAvailability = false }
-
-        let shares = loadSMBShares()
+        let shares = smbShares.shares
         let folders = env.libraryFolders.folders
+        defer {
+            checkingSMBAvailability = false
+            if shares != smbShares.shares || folders != env.libraryFolders.folders {
+                Task { await refreshSMBAvailability() }
+            }
+        }
         var verified: Set<UUID> = []
 
         for share in shares {
@@ -1458,6 +1475,7 @@ struct LibraryView: View {
             }
         }
 
+        guard shares == smbShares.shares, folders == env.libraryFolders.folders else { return }
         authenticatedSMBShareIDs = verified
         if filter == .smb && verified.isEmpty {
             filter = .recentlyAdded
@@ -1680,16 +1698,6 @@ struct LibraryView: View {
 }
 
 #if os(tvOS)
-private extension MediaItem {
-    /// A series keeps its focus identity when another episode becomes its card.
-    var tvLibraryDisplayID: String {
-        if isSeries {
-            return "series:" + (seriesTitle?.lowercased() ?? contentID?.stableKey ?? title.lowercased())
-        }
-        return id.uuidString
-    }
-}
-
 /// Focus belongs to the poster, preserving both the image colors and row geometry.
 private struct TVLibraryPosterButtonStyle: ButtonStyle {
     var selected = false

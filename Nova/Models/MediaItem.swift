@@ -18,6 +18,12 @@ struct MediaItem: Identifiable, Codable, Hashable, Sendable {
     var lastPlayedPosition: TimeInterval
     var addedDate: Date
     var lastPlayedDate: Date?
+    /// Per-title watch-state revision, including explicit resets with no played date.
+    var playbackRevision: TimeInterval? = nil
+
+    var playbackFreshness: TimeInterval {
+        max(playbackRevision ?? 0, lastPlayedDate?.timeIntervalSince1970 ?? 0)
+    }
     var isFavorite: Bool
     var legalAccessConfirmed: Bool
     var metadata: MediaMetadata
@@ -132,6 +138,8 @@ struct MediaItem: Identifiable, Codable, Hashable, Sendable {
         lastPlayedPosition = MediaReliabilityPolicy.validPosition(try c.decodeIfPresent(TimeInterval.self, forKey: .lastPlayedPosition) ?? 0)
         addedDate = try c.decodeIfPresent(Date.self, forKey: .addedDate) ?? Date()
         lastPlayedDate = try c.decodeIfPresent(Date.self, forKey: .lastPlayedDate)
+        playbackRevision = try c.decodeIfPresent(TimeInterval.self, forKey: .playbackRevision)
+            .flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         legalAccessConfirmed = try c.decodeIfPresent(Bool.self, forKey: .legalAccessConfirmed) ?? false
         metadata = try c.decodeIfPresent(MediaMetadata.self, forKey: .metadata) ?? MediaMetadata()

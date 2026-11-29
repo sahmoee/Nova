@@ -218,19 +218,42 @@ actor NovaDeclarativeProviderClient {
 
 @MainActor
 final class MediaIntegrationStore: ObservableObject {
-    @Published var smartPlaylists: [NovaSmartPlaylist] = [] { didSet { save() } }
+    @Published var smartPlaylists: [NovaSmartPlaylist] = [] {
+        didSet {
+            guard !applyingCloudPlaylists else { return }
+            save()
+            if smartPlaylists != oldValue { cloudPlaylists.persist(smartPlaylists) }
+        }
+    }
     @Published var extensions: [NovaDeclarativeExtension] = [] { didSet { save() } }
     @Published var repositoryURLs: [URL] = [] { didSet { save() } }
     @Published var discoveredDevices: [UPnPDevice] = []
     @Published var status: String?
     private let url: URL
+    private let cloudPlaylists = CloudBackedStore<[NovaSmartPlaylist]>(key: "cloud.smartPlaylists.v1")
+    private var playlistChanges: AnyCancellable?
+    private var applyingCloudPlaylists = false
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         url = support.appendingPathComponent("media-integrations.json")
         if let data = try? Data(contentsOf: url), let state = try? JSONDecoder().decode(State.self, from: data) { smartPlaylists = state.smartPlaylists; extensions = state.extensions; repositoryURLs = state.repositoryURLs }
+        if let synced = cloudPlaylists.load() { applyCloudPlaylists(synced) }
+        playlistChanges = cloudPlaylists.externalChange.sink { [weak self] playlists in
+            self?.applyCloudPlaylists(playlists)
+        }
         Task { await refreshRepositories() }
     }
+
+    private func applyCloudPlaylists(_ playlists: [NovaSmartPlaylist]) {
+        guard smartPlaylists != playlists else { return }
+        cloudPlaylists.cancelPendingPush()
+        applyingCloudPlaylists = true
+        smartPlaylists = playlists
+        applyingCloudPlaylists = false
+        save()
+    }
+
     private struct State: Codable { var smartPlaylists: [NovaSmartPlaylist]; var extensions: [NovaDeclarativeExtension]; var repositoryURLs: [URL] = [] }
     private func save() { try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true); if let data = try? JSONEncoder().encode(State(smartPlaylists: smartPlaylists, extensions: extensions, repositoryURLs: repositoryURLs)) { try? data.write(to: url, options: .atomic) } }
     func discoverUPnP() async { discoveredDevices = await UPnPDiscoveryClient().discover(); status = discoveredDevices.isEmpty ? "No UPnP/DLNA devices answered" : "Found \(discoveredDevices.count) devices" }

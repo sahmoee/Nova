@@ -57,12 +57,27 @@ def validate_archive(path, approved):
             raise ValueError("Invalid bundle identifier")
         if identifier in identifiers: raise ValueError("Duplicate bundle identifier")
         identifiers.add(identifier)
+        if identifier == "com.nova.app.tvos.topshelf" and platform == "appletvos":
+            required_capabilities = info.get("UIRequiredDeviceCapabilities", [])
+            has_arm64 = (isinstance(required_capabilities, list) and "arm64" in required_capabilities
+                         or isinstance(required_capabilities, dict) and required_capabilities.get("arm64") is True)
+            if not has_arm64:
+                raise ValueError("Apple TV Top Shelf must declare the arm64 device capability")
         executable = info.get("CFBundleExecutable")
         if not isinstance(executable, str) or not executable or pathlib.Path(executable).name != executable or executable in (".", ".."):
             raise ValueError("Invalid bundle executable")
         executable_path = bundle / ("Contents/MacOS" if (bundle / "Contents/Info.plist").is_file() else "") / executable
         if not executable_path.resolve().is_relative_to(bundle.resolve()) or not executable_path.is_file() or not os.access(executable_path, os.X_OK):
             raise ValueError("Missing or unsafe bundle executable")
+    if main.get("DTPlatformName") == "macosx":
+        for item in [apps[0], *apps[0].rglob("*")]:
+            if item.is_symlink():
+                continue
+            # App Store Connect's installer runs with a root-owned payload;
+            # ordinary users must still be able to traverse and read it.
+            needed = 0o005 if item.is_dir() else 0o004
+            if item.stat().st_mode & needed != needed:
+                raise ValueError("Mac bundle is not accessible to non-root users: " + str(item.relative_to(apps[0])))
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(apps[0])], check=True)
     return main
 

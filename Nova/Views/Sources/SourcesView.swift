@@ -12,7 +12,7 @@ struct SourcesView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var library: LibraryStore
     /// Drives the SMB card's real status (configured vs not) from saved shares.
-    @StateObject private var smbModel = SMBSharesModel()
+    @ObservedObject private var smbModel = SMBSharesModel.shared
     @StateObject private var healthMonitor = SourceHealthMonitor()
     @State private var rdUser: RealDebridUser?
 

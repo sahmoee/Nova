@@ -95,7 +95,7 @@ services.
 | Feature | Value | Notes |
 |---|---|---|
 | User stream rules (Omni "Regex") | High | Phase 4. Use bounded literal/regex matching with a compile check and length cap |
-| Top Shelf extension | High | Nova only has a capability flag. Feed it Continue Watching from the App Group |
+| Top Shelf extension | Implemented in source | Nova has an opt-in tvOS extension for Continue Watching and Recently Added; see `NOVA_TOP_SHELF.md` for release verification. |
 | MDBList aggregated ratings | Medium | User-supplied key in Keychain. Complements `OMDbClient` |
 | External player handoff (Infuse etc.) | Medium | `PlayerOptions` already references Infuse. Add x-callback return handling |
 | Trakt as a virtual catalog source | Medium | Omni's `TraktBridgeService` |

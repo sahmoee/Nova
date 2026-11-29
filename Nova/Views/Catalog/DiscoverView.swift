@@ -78,7 +78,7 @@ struct DiscoverView: View {
         } label: {
             Label("Browse categories", systemImage: "ellipsis.circle")
                 .font(.appFont(17, weight: .semibold))
-                .foregroundStyle(Theme.Colors.textSecondary)
+                .foregroundStyle(Theme.Colors.textPrimary)
         }
         .buttonStyle(NovaChipButtonStyle(providesSurface: true))
         .accessibilityHint("Open Smart Search, New and Hot, Live TV, Sports, or Anime")
@@ -107,6 +107,10 @@ struct DiscoverView: View {
                 VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     #if os(tvOS)
                     TVPageHeading(title: "Search", systemImage: "magnifyingglass")
+                    #elseif os(macOS)
+                    Text("Search movies, shows, live channels, and your connected catalogs")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.Colors.textSecondary)
                     #else
                     NovaGradientPageHeader(title: "Browse",
                                            subtitle: "Search movies, shows, live channels, and your connected catalogs",
@@ -152,6 +156,8 @@ struct DiscoverView: View {
             .background(Theme.Colors.appBackground.ignoresSafeArea())
             #if os(tvOS)
             .tvRootMenu()
+            #elseif os(macOS)
+            .navigationTitle("Search")
             #endif
             .navigationDestination(for: CatalogItem.self) { item in
                 ContentDetailView(item: item)
@@ -197,9 +203,20 @@ struct DiscoverView: View {
             Image(systemName: "magnifyingglass")
                 .font(.appFont(24))
                 .foregroundStyle(Theme.Colors.textSecondary)
-            TextField("Search movies and shows", text: $query)
+            TextField("Search movies and shows", text: $query, prompt:
+                PlatformCapabilities.platform == .mac ? Text("") : nil)
                 .textFieldStyle(.plain)
                 .font(.appFont(26))
+                #if os(macOS)
+                .overlay(alignment: .leading) {
+                    if query.isEmpty {
+                        Text("Search movies and shows")
+                            .foregroundStyle(.primary.opacity(0.72))
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                #endif
                 .foregroundStyle(Theme.Colors.textPrimary)
                 .focused($searchFocused)
                 .submitLabel(.search)
@@ -556,7 +573,7 @@ struct DiscoverView: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard q.count >= 2 else { return }
         guard AISearchService.isConfigured else {
-            aiError = "AI search isn't set up. Add your Cloudflare Worker URL in Settings ▸ AI Search."
+            aiError = "Choose and connect an AI provider in Settings → AI Search. Local library search is available without an account."
             return
         }
         searchTask?.cancel(); suggestTask?.cancel(); suggestions = []

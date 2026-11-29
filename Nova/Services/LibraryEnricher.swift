@@ -12,7 +12,7 @@ final class LibraryEnricher: ObservableObject {
     @Published var fractionComplete: Double = 0
     @Published var lastSummary: String?
 
-    private let session: URLSession = AppNetworking.shared
+    private var aiFailureCount = 0
 
     struct Options: Sendable {
         var fetchImages: Bool
@@ -35,6 +35,7 @@ final class LibraryEnricher: ObservableObject {
 
     func enrichLibrary(using env: AppEnvironment, options: Options) async {
         guard !isRunning else { return }
+        aiFailureCount = 0
         isRunning = true
         progress = "Starting…"
         defer { isRunning = false; progress = nil }
@@ -96,6 +97,9 @@ final class LibraryEnricher: ObservableObject {
         env.library.update(contentsOf: updated)
 
         lastSummary = summary(titlesFixed: titlesFixed, imagesAdded: imagesAdded, options: options)
+        if aiFailureCount > 0 {
+            lastSummary = (lastSummary ?? "") + " AI was unavailable for \(aiFailureCount) item(s); local title cleanup was used."
+        }
     }
 
     /// Computes the enrichment for a single item without mutating the library.
@@ -138,30 +142,12 @@ final class LibraryEnricher: ObservableObject {
     }
 
     private func aiCleanTitle(_ raw: String) async -> String? {
-        guard AISearchService.isConfigured, let base = AISearchService.workerURL else { return nil }
-        // Route to the Worker's /titles endpoint like AISearchService and
-        // BackupManager do; posting to the bare base URL silently failed.
-        let url = NovaWorkerConfiguration.endpoint(base: base, path: NovaIdentifiers.WorkerPath.titles)
         let prompt = "Return only the clean movie or TV show title for this filename, with no year, resolution, codec, or release tags: \(raw)"
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        // FIX: attach the Worker auth headers like every other Worker call does.
-        // Without them, a token-protected Worker rejects all AI title cleanups.
-        for (k, v) in AISearchService.authHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        req.httpBody = try? JSONEncoder().encode(["query": prompt])
-        req.timeoutInterval = 20
-        guard let (data, response) = try? await session.data(for: req),
-              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
-        if let decoded = try? JSONDecoder().decode(AIEnrichResponse.self, from: data),
-           let first = decoded.titles.first?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !first.isEmpty {
-            return first
+        do {
+            return try await AISearchService.rawTitles(for: prompt).first
+        } catch {
+            aiFailureCount += 1
+            return nil
         }
-        return nil
     }
-}
-
-private struct AIEnrichResponse: Codable {
-    let titles: [String]
 }

@@ -73,5 +73,7 @@
 			</dict>
 		</dict>
 	</array>
+	<key>NovaSharedKeychainGroup</key>
+	<string>$(DEVELOPMENT_TEAM).com.nova.app.secrets</string>
 </dict>
 </plist>

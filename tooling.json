@@ -1,7 +1,8 @@
 {
   "project": "Nova.xcodeproj",
   "approved_xcode_builds": [
-    "27A266a"
+    "27A266a",
+    "17C529"
   ],
   "schemes": [
     {

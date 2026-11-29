@@ -13,7 +13,7 @@ import UIKit
 import Combine
 
 struct SMBListView: View {
-    @StateObject private var model = SMBSharesModel()
+    @ObservedObject private var model = SMBSharesModel.shared
     @State private var showingAdd = false
     // Share pending delete confirmation, so a stray tap can't remove it.
     @State private var pendingDelete: SMBShare?
@@ -348,6 +348,7 @@ struct SMBAddView: View {
 
 @MainActor
 final class SMBSharesModel: ObservableObject {
+    static let shared = SMBSharesModel()
     @Published private(set) var shares: [SMBShare] = []
 
     private let fileURL: URL
@@ -356,7 +357,7 @@ final class SMBSharesModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private static let cloudKey = "cloud.smbShares"
 
-    init() {
+    private init() {
         let support = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -371,6 +372,10 @@ final class SMBSharesModel: ObservableObject {
             .sink { [weak self] keys in
                 if keys.contains(Self.cloudKey) { self?.mergeFromCloud() }
             }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .novaBackupRestored)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.load() }
             .store(in: &cancellables)
     }
 
@@ -401,15 +406,14 @@ final class SMBSharesModel: ObservableObject {
     /// Retroactively replaces Tailscale IPs with stable MagicDNS names. Share IDs
     /// stay unchanged, so their Keychain passwords remain attached.
     private func preferTailscaleNames() async {
-        var changed = false
-        for index in shares.indices {
-            let resolved = await SMBHostResolver.preferredHost(for: shares[index].host)
-            if SMBHostResolver.isTailscaleName(resolved), resolved != shares[index].host {
-                shares[index].host = resolved
-                changed = true
-            }
+        for share in shares {
+            let resolved = await SMBHostResolver.preferredHost(for: share.host)
+            guard SMBHostResolver.isTailscaleName(resolved), resolved != share.host,
+                  let index = shares.firstIndex(where: { $0.id == share.id && $0.host == share.host })
+            else { continue }
+            shares[index].host = resolved
+            persist()
         }
-        if changed { persist() }
     }
 
     func add(_ share: SMBShare, password: String) {

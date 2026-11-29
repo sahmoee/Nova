@@ -2,16 +2,12 @@
 //  WhatsNew.swift
 //  Nova
 //
-//  Drives the "What's New" screen. To keep it always current, add a new
-//  ReleaseNote to the top of `WhatsNew.releases` whenever you ship a version.
-//  The screen is shown automatically the first time the app runs a version newer
-//  than the last one the user saw, and is always reachable from Settings.
-//
-//  KEEP THIS UPDATED: the entry whose `version` matches the app's marketing
-//  version is shown on launch after an update.
+//  Authored release notes are offered once per content revision, and remain
+//  reachable from Settings. Build-number-only changes do not reopen them.
 //
 
 import Foundation
+import Combine
 
 struct ReleaseFeature: Identifiable {
     let id = UUID()
@@ -24,10 +20,11 @@ struct ReleaseFeature: Identifiable {
 }
 
 struct ReleaseNote: Identifiable {
-    let id = UUID()
     let version: String          // marketing version, e.g. "2"
     let headline: String
     let features: [ReleaseFeature]
+    var revision: String = ""
+    var id: String { revision.isEmpty ? version : revision }
 }
 
 enum WhatsNew {
@@ -36,35 +33,36 @@ enum WhatsNew {
     static let releases: [ReleaseNote] = [
         ReleaseNote(
             version: "1.7",
-            headline: "A new look for Nova",
+            headline: "More ways to watch and stay in sync",
             features: [
                 ReleaseFeature(
-                    symbol: "sidebar.left",
-                    title: "A sidebar for every section",
-                    detail: "Home, Search, Movies, Series, Library and Settings sit in one sidebar. On Apple TV it rests as icons and opens when you press Back.",
-                    tryItTab: .movies
+                    symbol: "play.rectangle.on.rectangle",
+                    title: "Continue Watching and Next Up",
+                    detail: "Pick up a movie or episode from Home, and find the next aired episode in Nova Tracker. Tracker-only progress opens the title for you to choose a source.",
+                    tryItTab: .home
                 ),
                 ReleaseFeature(
-                    symbol: "sparkles.tv",
-                    title: "A featured hero with title logos",
-                    detail: "Home leads with titles from your Top Row catalogs, then steps aside to preview whatever you focus in the rows below."
+                    symbol: "clock.arrow.circlepath",
+                    title: "Your viewing history",
+                    detail: "Nova Tracker shows a paged rewatch timeline, recent activity and watch-time summaries for the history loaded so far."
                 ),
                 ReleaseFeature(
-                    symbol: "rectangle.3.group",
-                    title: "Catalogs your way",
-                    detail: "Rename, reorder, hide or pin any catalog to the Top Row, and pick poster or landscape cards for each row."
+                    symbol: "arrow.triangle.2.circlepath.icloud",
+                    title: "Sync and restore controls",
+                    detail: "See pending Tracker changes and sync errors, preview a portable Tracker backup on iPhone or iPad, and choose which sections to restore."
                 ),
                 ReleaseFeature(
-                    symbol: "tag",
-                    title: "Stream Rules",
-                    detail: "Tag, prefer, avoid or hide streams by name, and choose which matches Auto-Select plays first."
+                    symbol: "rectangle.stack.badge.play",
+                    title: "Know your sources",
+                    detail: "Check saved watchlist source references, compare playable copies in title details, and see source information before playback. Connectivity is not verified until you play."
                 ),
                 ReleaseFeature(
-                    symbol: "paintbrush",
-                    title: "Appearance options",
-                    detail: "Choose card size, always-visible titles, a compact Continue Watching row and a high-contrast focus outline."
+                    symbol: "person.crop.circle",
+                    title: "A Home for each profile",
+                    detail: "Choose each profile's Home rows, auto-advance and artwork motion preferences in Settings."
                 )
-            ]
+            ],
+            revision: "1.7-2026-11-21"
         ),
         ReleaseNote(
             version: "3",
@@ -197,28 +195,24 @@ enum WhatsNew {
     /// The newest release note.
     static var latest: ReleaseNote? { releases.first }
 
-    /// A generic note used when there is no hand-written entry for the current
-    /// version. This guarantees the What's New screen always has something to show
-    /// after an update, even when a specific changelog wasn't authored for it.
+    /// Settings can still open an unknown version without presenting old notes.
     static func fallbackNote(version: String) -> ReleaseNote {
         ReleaseNote(
             version: version,
-            headline: "Improvements and fixes",
+            headline: "Release notes unavailable",
             features: [
                 ReleaseFeature(
-                    symbol: "sparkles",
-                    title: "Refinements under the hood",
-                    detail: "This build includes stability fixes and small improvements across the app."
+                    symbol: "info.circle",
+                    title: "No notes for this version",
+                    detail: "There are no authored release notes for this version of Nova."
                 )
             ]
         )
     }
 
-    /// The note to present for a version: the authored one if it exists, otherwise
-    /// the newest authored note (so real release notes still show after version
-    /// bumps between authored entries), otherwise the generic fallback.
+    /// Unknown versions get a neutral note in Settings, never old notes called new.
     static func resolvedNote(for version: String) -> ReleaseNote {
-        note(for: version) ?? latest ?? fallbackNote(version: version)
+        note(for: version) ?? fallbackNote(version: version)
     }
 }
 
@@ -228,13 +222,21 @@ enum WhatsNew {
 final class WhatsNewTracker: ObservableObject {
     static let shared = WhatsNewTracker()
 
-    // Keyed off the build number so a new What's New is offered on every increment,
-    // since version and build now move together on each build or fix.
-    private let key = "whatsNew.lastSeenBuild"
+    // This local-only key is excluded from cloud preferences and snapshots.
+    private let key = "nova.whatsNew.localSeenRevision"
+    private let defaults: UserDefaults
+    private let versionOverride: String?
+    private let noteOverride: ReleaseNote?
+
+    init(defaults: UserDefaults = .standard, version: String? = nil, note: ReleaseNote? = nil) {
+        self.defaults = defaults
+        versionOverride = version
+        noteOverride = note
+    }
 
     /// The app's current marketing version from the bundle (CFBundleShortVersionString).
     var currentVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1"
+        versionOverride ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1"
     }
 
     /// The app's current build number from the bundle (CFBundleVersion).
@@ -244,17 +246,23 @@ final class WhatsNewTracker: ObservableObject {
 
     /// The release note to show for the current version (authored or fallback).
     var currentNote: ReleaseNote {
-        WhatsNew.resolvedNote(for: currentVersion)
+        noteOverride ?? WhatsNew.resolvedNote(for: currentVersion)
     }
 
-    /// Whether a What's New screen should be shown: the user hasn't seen this build yet.
+    private var authoredNote: ReleaseNote? {
+        noteOverride ?? WhatsNew.note(for: currentVersion)
+    }
+
+    /// Only an authored revision is offered automatically. Old build acknowledgements
+    /// cannot acknowledge newly authored content.
     func shouldShow() -> Bool {
-        let seen = UserDefaults.standard.string(forKey: key)
-        return seen != currentBuild
+        guard let note = authoredNote, !note.revision.isEmpty else { return false }
+        return defaults.string(forKey: key) != note.revision
     }
 
-    /// Marks the current build as seen so the screen isn't shown again until the next one.
+    /// Continue and interactive sheet dismissal share this idempotent acknowledgement.
     func markSeen() {
-        UserDefaults.standard.set(currentBuild, forKey: key)
+        guard let note = authoredNote, !note.revision.isEmpty else { return }
+        defaults.set(note.revision, forKey: key)
     }
 }

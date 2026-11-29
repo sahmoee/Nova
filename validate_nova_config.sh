@@ -24,10 +24,10 @@ ok()   { printf "  ✓ %s\n" "$1"; }
 if [[ ! -f "$PBX" ]]; then echo "validate_nova_config: pbxproj missing"; exit 2; fi
 
 echo "== Bundle identifiers =="
-EXPECTED_IDS=$(printf '%s\n' com.nova.app.ios com.nova.app.ios.widgets com.nova.app.tvos com.nova.app.ios.tests com.nova.app.mac | sort)
+EXPECTED_IDS=$(printf '%s\n' com.nova.app.ios com.nova.app.ios.widgets com.nova.app.tvos com.nova.app.tvos.topshelf com.nova.app.ios.tests com.nova.app.mac | sort)
 FOUND_IDS=$(grep -o 'PRODUCT_BUNDLE_IDENTIFIER = [^;]*;' "$PBX" \
   | sed 's/PRODUCT_BUNDLE_IDENTIFIER = //; s/;$//; s/^"//; s/"$//' | sort -u)
-if [[ "$FOUND_IDS" == "$EXPECTED_IDS" ]]; then ok "all five intended app, extension, and test IDs"; else
+if [[ "$FOUND_IDS" == "$EXPECTED_IDS" ]]; then ok "all six intended app, extension, and test IDs"; else
   bad "bundle IDs differ from expected"; echo "--- found:"; echo "$FOUND_IDS" | sed 's/^/      /'
 fi
 
@@ -36,13 +36,13 @@ if grep -q "DEVELOPMENT_TEAM = 5DV5N49VG8" "$PBX"; then ok "Team 5DV5N49VG8"; el
 if grep -oE "DEVELOPMENT_TEAM = [A-Z0-9]+" "$PBX" | sort -u | grep -qv "5DV5N49VG8"; then bad "a different Team ID also present"; fi
 
 echo "== App Group =="
-# Use grep exit status only (no string capture): both real entitlement files
+# Use grep exit status only (no string capture): all app and extension entitlement files
 # must declare Nova's App Group so the shared container is visible everywhere.
 GROUP_OK=1
-for ent in "NovaWidgetsExtension.entitlements" "Nova/Resources/Nova.entitlements"; do
+for ent in "NovaWidgetsExtension.entitlements" "Nova/Resources/Nova.entitlements" "NovaTopShelf/NovaTopShelf.entitlements" "Nova/Resources/Nova-tvOS.entitlements"; do
   grep -q "group\.nova\.ios" "$ROOT/$ent" 2>/dev/null || GROUP_OK=0
 done
-if [ "$GROUP_OK" -eq 1 ]; then ok "App Group group.nova.ios (both entitlements)"; else
+if [ "$GROUP_OK" -eq 1 ]; then ok "App Group group.nova.ios (app and extension entitlements)"; else
   bad "App Group not set to group.nova.ios"
 fi
 # Also ensure shared-storage code uses the same group and no stale id.

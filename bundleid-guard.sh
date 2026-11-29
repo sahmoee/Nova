@@ -84,7 +84,7 @@ bundle_ids | sort | uniq -c | sort -rn \
     done
 
 # Each target has an intentional identity; SDK-qualified overrides are audited too.
-ALLOWED_IDS="com.nova.app.ios com.nova.app.ios.widgets com.nova.app.tvos com.nova.app.ios.tests com.nova.app.mac"
+ALLOWED_IDS="com.nova.app.ios com.nova.app.ios.widgets com.nova.app.tvos com.nova.app.tvos.topshelf com.nova.app.ios.tests com.nova.app.mac"
 UNEXPECTED=""
 while read -r id; do
   [ -z "$id" ] && continue

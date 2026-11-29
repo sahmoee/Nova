@@ -24,6 +24,14 @@ final class MediaServerStore: ObservableObject {
     @Published var statusMessage: String?
 
     private let defaultsKey = "media.servers.v1"
+    private static let cloudPrefix = "cloud.mediaServer.v1."
+    private var cloudUpdates: AnyCancellable?
+    private let cloud: CloudSync?
+
+    private struct CloudConnection: Codable {
+        let connection: MediaServerConnection?
+        let deleted: Bool
+    }
     private unowned let library: LibraryStore
     private let client: any MediaServerIndexing
     private let defaults: UserDefaults
@@ -38,19 +46,77 @@ final class MediaServerStore: ObservableObject {
 
     init(library: LibraryStore, client: any MediaServerIndexing = MediaServerClient(), defaults: UserDefaults = .standard,
          credentials: MediaServerCredentialAccess = .keychain,
-         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         cloud: CloudSync? = nil) {
         self.uptime = uptime
+        self.cloud = cloud ?? (defaults === UserDefaults.standard ? CloudSync.shared : nil)
         self.library = library; self.client = client; self.defaults = defaults; self.credentials = credentials
-        guard let data = defaults.data(forKey: defaultsKey) else { return }
-        do {
-            guard data.count <= 2 * 1024 * 1024 else { throw MediaServerError.unreadableConfiguration }
-            let saved = try Coders.decoder.decode([MediaServerConnection].self, from: data)
-            guard Set(saved.map(\.id)).count == saved.count else { throw MediaServerError.unreadableConfiguration }
-            connections = saved
-        } catch {
-            configurationUnreadable = true
-            statusMessage = MediaServerError.unreadableConfiguration.localizedDescription
+        if let data = defaults.data(forKey: defaultsKey) {
+            do {
+                guard data.count <= 2 * 1024 * 1024 else { throw MediaServerError.unreadableConfiguration }
+                let saved = try Coders.decoder.decode([MediaServerConnection].self, from: data)
+                guard Set(saved.map(\.id)).count == saved.count else { throw MediaServerError.unreadableConfiguration }
+                connections = saved
+            } catch {
+                configurationUnreadable = true
+                statusMessage = MediaServerError.unreadableConfiguration.localizedDescription
+            }
         }
+        if let cloud = self.cloud {
+            cloudUpdates = cloud.externalChange.sink { [weak self] keys in
+                self?.receiveCloudConnections(keys)
+            }
+            receiveCloudConnections(Set(cloud.storedKeys))
+        }
+    }
+
+    private func receiveCloudConnections(_ keys: Set<String>) {
+        guard !configurationUnreadable, let cloud else { return }
+        var candidate = connections
+        var changed: Set<UUID> = []
+        for key in keys where key.hasPrefix(Self.cloudPrefix) {
+            guard let id = UUID(uuidString: String(key.dropFirst(Self.cloudPrefix.count))),
+                  let data = cloud.data(forKey: key), data.count < 64_000,
+                  let record = try? Coders.decoder.decode(CloudConnection.self, from: data),
+                  record.deleted == (record.connection == nil)
+            else { continue }
+            if let incoming = record.connection {
+                guard incoming.id == id else { continue }
+                if let index = candidate.firstIndex(where: { $0.id == id }) {
+                    guard incoming.mayReuseCredential(from: candidate[index]),
+                          portableConnection(candidate[index]) != incoming else { continue }
+                    candidate[index] = incoming
+                } else {
+                    candidate.append(incoming)
+                }
+                changed.insert(id)
+            } else if candidate.contains(where: { $0.id == id }) {
+                candidate.removeAll { $0.id == id }
+                changed.insert(id)
+            }
+        }
+        guard !changed.isEmpty, let data = try? encoded(candidate) else { return }
+        for id in changed {
+            authOwners.retire(id)
+            retireIndex(id)
+        }
+        publish(candidate, data: data)
+    }
+
+    private func portableConnection(_ connection: MediaServerConnection) -> MediaServerConnection {
+        var copy = connection
+        copy.availableLibraries = []
+        copy.lastIndexed = nil
+        copy.indexedItemCount = 0
+        copy.lastError = nil
+        return copy
+    }
+
+    private func publishCloudConnection(_ connection: MediaServerConnection?, id: UUID) {
+        guard let cloud,
+              let data = try? Coders.encoder.encode(CloudConnection(connection: connection.map(portableConnection), deleted: connection == nil)),
+              data.count < 64_000 else { return }
+        cloud.setData(data, forKey: Self.cloudPrefix + id.uuidString)
     }
 
     deinit { refreshTask?.cancel(); for task in indexTasks.values { task.cancel() } }
@@ -83,6 +149,7 @@ final class MediaServerStore: ObservableObject {
         try credentials.write(secret, connection.tokenAccount)
         authOwners.retire(connection.id); retireIndex(connection.id)
         publish(candidate, data: data)
+        publishCloudConnection(connection, id: connection.id)
     }
 
     func connect(_ draft: MediaServerConnection, password: String, token: String) async throws -> MediaServerConnection {
@@ -119,6 +186,7 @@ final class MediaServerStore: ObservableObject {
             if removeIndexedItems, !library.reconcileMediaServer([], connectionID: connection.id) { throw MediaServerError.localPersistence }
             try credentials.remove(connection.tokenAccount)
             publish(candidate, data: data)
+            publishCloudConnection(nil, id: connection.id)
             retryGates.removeValue(forKey: connection.id)
             statusMessage = "Removed \(connection.name)."
         } catch { statusMessage = "The server could not be removed. " + error.localizedDescription }

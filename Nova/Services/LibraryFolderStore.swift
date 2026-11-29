@@ -53,11 +53,7 @@ final class LibraryFolderStore: ObservableObject {
     }
 
     func loadShares() -> [SMBShare] {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        guard let url = support?.appendingPathComponent("smb_shares.json"),
-              let data = try? Data(contentsOf: url),
-              let shares = try? JSONDecoder().decode([SMBShare].self, from: data) else { return [] }
-        return shares
+        SMBSharesModel.shared.shares
     }
 
     var availableShares: [SMBShare] { loadShares() }

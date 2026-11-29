@@ -23,7 +23,11 @@ struct RootView: View {
     @FocusState private var sidebarFocus: AppTab?
     @AppStorage(OmniLayoutKey.sidebarStyle) private var sidebarStyleRaw = OmniSidebarStyle.rail.rawValue
     #endif
-    @State private var offerRestore = false
+    private struct IncomingSetup: Identifiable {
+        let id = UUID()
+        let code: String
+    }
+    @State private var incomingSetup: IncomingSetup?
     @State private var showWhatsNew = false
     @AppStorage("hasSeenPersonalMediaDisclosure") private var hasSeenDisclosure = false
     @State private var reopenItem: MediaItem?
@@ -41,7 +45,20 @@ struct RootView: View {
             .environmentObject(nav)
             .environment(\.dynamicAccent, accentManager.accent)
             .tint(accentManager.accent)
-            .onOpenURL { nav.handle(url: $0) }
+            .onOpenURL { url in
+                if let code = DeepLink.setupCode(from: url) {
+                    incomingSetup = IncomingSetup(code: code)
+                } else {
+                    nav.handle(url: url)
+                }
+            }
+            .sheet(item: $incomingSetup) { setup in
+                NavigationStack {
+                    BackupView(initialShareCode: setup.code)
+                        .toolbar { Button("Close") { incomingSetup = nil } }
+                }
+                .environmentObject(env)
+            }
             .novaFullScreenCover(item: $reopenItem) { item in
                 // NavigationStack so the player's internal next-episode navigation
                 // works, and the cover guarantees nothing else is visible behind it.
@@ -58,19 +75,24 @@ struct RootView: View {
             )) {
                 PersonalMediaDisclosureView { hasSeenDisclosure = true }
             }
-            .onAppear(perform: maybeOfferRestore)
-            .onAppear(perform: autoSyncFromCloud)
             .onAppear(perform: maybeShowWhatsNew)
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                await autoSyncFromCloud()
+            }
+            .onReceive(CloudSync.shared.externalChange) { keys in
+                guard keys.contains(BackupCompatibility.currentCloudKey) else { return }
+                Task { await autoSyncFromCloud() }
+            }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active {
-                    autoSyncFromCloud()
-                } else if phase == .background {
+                if phase == .background {
                     BackupManager.shared.createBackup()
                 }
             }
-            .sheet(isPresented: $showWhatsNew) {
+            .sheet(isPresented: $showWhatsNew, onDismiss: {
+                WhatsNewTracker.shared.markSeen()
+            }) {
                 WhatsNewView(note: WhatsNewTracker.shared.currentNote) {
-                    WhatsNewTracker.shared.markSeen()
                     showWhatsNew = false
                 }
                 #if os(iOS)
@@ -97,20 +119,7 @@ struct RootView: View {
             } message: {
                 Text("A link asked Nova to add the addon at \(nav.pendingAddonInstall?.host ?? "an unknown site"). Only install addons you trust.")
             }
-            .alert("Restore your setup?", isPresented: $offerRestore) {
-                Button("Restore from iCloud") {
-                    if BackupManager.shared.restoreFromCloud() {
-                        ToastCenter.shared.show("Restored from iCloud", systemImage: "checkmark.icloud.fill")
-                    }
-                }
-                Button("Not Now", role: .cancel) {}
-            } message: {
-                if let info = BackupManager.shared.availableSnapshotInfo() {
-                    Text("Found a backup from \(info.device). Restore your preferences, sources, addons, and logins onto this device?")
-                } else {
-                    Text("Found a backup in iCloud. Restore it onto this device?")
-                }
-            }
+
     }
 
     // MARK: - Adaptive shell
@@ -395,29 +404,26 @@ struct RootView: View {
     // MARK: - Lifecycle
 
     private func maybeShowWhatsNew() {
-        guard !offerRestore else { return }
+        let defaults = UserDefaults.standard
+        let launchedKey = "app.hasLaunchedBefore"
+        if !defaults.bool(forKey: launchedKey) {
+            defaults.set(true, forKey: launchedKey)
+            WhatsNewTracker.shared.markSeen()
+        }
         if WhatsNewTracker.shared.shouldShow() { showWhatsNew = true }
     }
 
-    private func autoSyncFromCloud() {
-        if BackupManager.shared.autoSyncOnLaunch() {
+    private func autoSyncFromCloud() async {
+        let backup = BackupManager.shared
+        CloudSync.shared.pull()
+        await backup.refreshCloudStatus()
+        guard !Task.isCancelled else { return }
+        if backup.autoSyncOnLaunch() {
             ToastCenter.shared.show("Synced from iCloud", systemImage: "checkmark.icloud.fill")
         }
     }
 
-    private func maybeOfferRestore() {
-        let defaults = UserDefaults.standard
-        let launchedKey = "app.hasLaunchedBefore"
-        guard !defaults.bool(forKey: launchedKey) else { return }
-        defaults.set(true, forKey: launchedKey)
-        WhatsNewTracker.shared.markSeen()
-        if env.library.items.isEmpty, BackupManager.shared.hasCloudSnapshot() {
-            offerRestore = true
-        }
-    }
 }
-
-
 
 // MARK: - Anime tab (boxd feature #3)
 // A dedicated anime catalog: Japanese-origin Animation titles across several shelves,
@@ -504,7 +510,6 @@ struct AnimeView: View {
         loaded = true
     }
 }
-
 
 // MARK: - Airing calendar (tracked shows)
 // An auto-updating calendar with exactly one entry per tracked series. It shows the
@@ -617,7 +622,13 @@ struct AiringCalendarView: View {
             guard let episode = upcoming ?? newlyReleased,
                   let ds = episode.air_date, let d = Self.ymd.date(from: ds), d >= today else { continue }
             var label = String(format: "S%02dE%02d", episode.season_number ?? 0, episode.episode_number ?? 0)
-            if let name = episode.name, !name.isEmpty { label += " · \(name)" }
+            let number = episode.episode_number ?? 0
+            let season = episode.season_number ?? 0
+            let showCatalog = m.asCatalogItem()
+            let episodeInfo = EpisodeInfo(season: season, number: number, title: episode.name)
+            if let name = episode.name, !name.isEmpty {
+                label += " · \(EpisodeSpoilerPolicy.displayTitle(episodeInfo, in: showCatalog, library: env.library))"
+            }
             label += upcoming != nil ? " · Upcoming" : " · Released today"
             let cid = m.contentID ?? ContentID(imdb: nil, tmdb: tmdb, trakt: nil, type: .series)
             let catalog = CatalogItem(contentID: cid, title: m.displayTitle, posterURL: m.posterURL)

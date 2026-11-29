@@ -1,4 +1,3 @@
-#if DEBUG
 import CloudKit
 import CryptoKit
 import Foundation
@@ -112,6 +111,7 @@ final class CloudPlaybackSync: CKSyncEngineDelegate {
             guard seedMissing(importLegacy(), engine: engine) else { return false }
             try await engine.sendChanges()
             return self.engine === engine && canAdvanceFetchState
+                && !journal.entries.isEmpty
                 && engine.state.pendingDatabaseChanges.isEmpty
                 && !journal.entries.values.contains(where: \.pending)
         } catch {
@@ -144,7 +144,7 @@ final class CloudPlaybackSync: CKSyncEngineDelegate {
             if case .signIn(let currentUser) = event.changeType, currentUser == account { return }
             engine = nil
             isConnected = false
-            report("The iCloud account changed. Restart Nova to reconnect playback sync.")
+            report("Playback sync paused because the iCloud account changed.")
         case .fetchedRecordZoneChanges(let event):
             for modification in event.modifications {
                 reconcile(modification.record, acknowledged: false, engine: syncEngine)
@@ -243,4 +243,3 @@ final class CloudPlaybackSync: CKSyncEngineDelegate {
         }
     }
 }
-#endif

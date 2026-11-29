@@ -53,16 +53,41 @@ private struct ViewingProfileState: Codable {
 final class ViewingProfileStore: ObservableObject {
     static let shared = ViewingProfileStore()
 
-    @Published private(set) var profiles: [ViewingProfile]
+    @Published private(set) var profiles: [ViewingProfile] {
+        didSet {
+            #if os(tvOS)
+            if profiles.count != 1 || profiles.first?.isKidsProfile != false ||
+                profiles.first?.id != oldValue.first?.id {
+                TopShelfStorage.disable()
+            }
+            #endif
+        }
+    }
     @Published var activeProfileID: UUID {
-        didSet { persist() }
+        didSet {
+            guard !applyingRemote, oldValue != activeProfileID else { return }
+            loadActivePreferences()
+            persist()
+        }
     }
     @Published var preferences: AppleTVExperiencePreferences {
-        didSet { persist() }
+        didSet {
+            guard !applyingRemote else { return }
+            saveActivePreferences()
+            persist()
+        }
+    }
+    @Published var spoilerSafeEpisodes = false {
+        didSet {
+            guard !applyingRemote else { return }
+            UserDefaults.standard.set(spoilerSafeEpisodes, forKey: "nova.profile.spoilers.\(activeProfileID.uuidString)")
+        }
     }
 
     private let backing = CloudBackedStore<ViewingProfileState>(key: PrefKey.viewingProfiles)
     private var applyingRemote = false
+    private var legacyPreferences = AppleTVExperiencePreferences()
+    private let localPreferencesKey = "nova.profile.homePreferences.v1"
     private var cancellable: AnyCancellable?
 
     private init() {
@@ -72,6 +97,7 @@ final class ViewingProfileStore: ObservableObject {
                 ? saved.activeProfileID
                 : saved.profiles[0].id
             preferences = saved.preferences
+            legacyPreferences = saved.preferences
         } else {
             let primary = ViewingProfile(name: "My Profile", systemImage: "person.crop.circle.fill")
             profiles = [primary]
@@ -79,15 +105,18 @@ final class ViewingProfileStore: ObservableObject {
             preferences = AppleTVExperiencePreferences()
         }
 
+        loadActivePreferences()
+
         cancellable = backing.externalChange
             .sink { [weak self] state in
                 guard let self, !state.profiles.isEmpty else { return }
                 self.applyingRemote = true
                 self.profiles = state.profiles
+                self.legacyPreferences = state.preferences
                 self.activeProfileID = state.profiles.contains(where: { $0.id == state.activeProfileID })
                     ? state.activeProfileID
                     : state.profiles[0].id
-                self.preferences = state.preferences
+                self.loadActivePreferences()
                 self.applyingRemote = false
             }
     }
@@ -122,6 +151,9 @@ final class ViewingProfileStore: ObservableObject {
 
     func remove(_ profile: ViewingProfile) {
         guard profiles.count > 1 else { return }
+        var all = storedPreferences()
+        all[profile.id.uuidString] = nil
+        writePreferences(all)
         profiles.removeAll { $0.id == profile.id }
         if activeProfileID == profile.id {
             activeProfileID = profiles[0].id
@@ -141,6 +173,50 @@ final class ViewingProfileStore: ObservableObject {
         guard !applyingRemote else { return }
         backing.persist(ViewingProfileState(profiles: profiles,
                                             activeProfileID: activeProfileID,
-                                            preferences: preferences))
+                                            preferences: legacyPreferences))
+    }
+
+    private func storedPreferences() -> [String: AppleTVExperiencePreferences] {
+        guard let data = UserDefaults.standard.data(forKey: localPreferencesKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: AppleTVExperiencePreferences].self, from: data)) ?? [:]
+    }
+
+    private func writePreferences(_ all: [String: AppleTVExperiencePreferences]) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(all), forKey: localPreferencesKey)
+    }
+
+    private func saveActivePreferences() {
+        var all = storedPreferences()
+        all[activeProfileID.uuidString] = preferences
+        writePreferences(all)
+    }
+
+    private func loadActivePreferences() {
+        let wasApplyingRemote = applyingRemote
+        applyingRemote = true
+        preferences = storedPreferences()[activeProfileID.uuidString] ?? legacyPreferences
+        spoilerSafeEpisodes = UserDefaults.standard.bool(forKey: "nova.profile.spoilers.\(activeProfileID.uuidString)")
+        applyingRemote = wasApplyingRemote
+    }
+}
+
+@MainActor
+enum EpisodeSpoilerPolicy {
+    static func isHidden(_ episode: EpisodeInfo, in show: CatalogItem, library: LibraryStore) -> Bool {
+        ViewingProfileStore.shared.spoilerSafeEpisodes &&
+        !library.isEpisodeWatched(imdb: show.contentID.imdb, tmdb: show.contentID.tmdb,
+                                  season: episode.season, number: episode.number)
+    }
+
+    static func displayTitle(_ episode: EpisodeInfo, in show: CatalogItem, library: LibraryStore) -> String {
+        isHidden(episode, in: show, library: library) ? "Unwatched episode" : episode.displayTitle
+    }
+
+    static func overview(_ episode: EpisodeInfo, in show: CatalogItem, library: LibraryStore) -> String? {
+        isHidden(episode, in: show, library: library) ? nil : episode.overview
+    }
+
+    static func stillURL(_ episode: EpisodeInfo, in show: CatalogItem, library: LibraryStore) -> URL? {
+        isHidden(episode, in: show, library: library) ? nil : episode.stillURL
     }
 }

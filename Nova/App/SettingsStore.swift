@@ -249,8 +249,17 @@ final class SettingsStore: ObservableObject {
     /// When on, source setup, magnets/direct URLs, and advanced settings are hidden,
     /// so a shared Apple TV shows only the library and playback. A PIN gates exit.
     @Published var guestMode: Bool {
-        didSet { defaults.set(guestMode, forKey: Key.guestMode) }
+        didSet {
+            defaults.set(guestMode, forKey: Key.guestMode)
+            #if os(tvOS)
+            if guestMode { TopShelfStorage.disable() }
+            #endif
+        }
     }
+    #if os(tvOS)
+    static var isGuestModeOnThisTV: Bool { UserDefaults.standard.bool(forKey: Key.guestMode) }
+    #endif
+
     /// Optional 4-digit PIN required to leave guest mode. Empty = no PIN.
     @Published var guestPIN: String {
         didSet { defaults.set(guestPIN, forKey: Key.guestPIN) }

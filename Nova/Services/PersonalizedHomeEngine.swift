@@ -8,6 +8,16 @@
 
 import Foundation
 
+enum HomeArtworkMotionPolicy {
+    static func reduced(system: Bool, preferences: AppleTVExperiencePreferences) -> Bool {
+        system || preferences.reduceArtworkMotion
+    }
+
+    static func rotates(system: Bool, preferences: AppleTVExperiencePreferences) -> Bool {
+        preferences.autoAdvanceHero && !reduced(system: system, preferences: preferences)
+    }
+}
+
 enum SmartHomeRailKind: String, Hashable {
     case topPicks
     case finishTonight
@@ -106,6 +116,7 @@ enum PersonalizedHomeEngine {
     @MainActor
     static func upNext(library: LibraryStore) -> [MediaItem] {
         deduplicated(library.continueWatching + library.queuedItems)
+            .filter { !library.isDismissedFromHomeUpNext($0) }
     }
 
     /// Produces a Home feed where a title appears only once across all rails. A
@@ -235,32 +246,8 @@ enum PersonalizedHomeEngine {
         return items.filter { seen.insert(displayIdentity($0)).inserted }
     }
 
-    /// Identity used only to collapse the Home feed so one title never appears
-    /// under more than one rail. Deliberately *semantic* (normalized title + year,
-    /// or series + episode) rather than the source-specific content id: the same
-    /// movie imported from two sources — an addon carrying an IMDB id and an SMB
-    /// file carrying none, say — has two different `contentID`s but is a single
-    /// title to the viewer and must occupy a single card. Keying on the content id
-    /// let those copies slip past the cross-rail de-dupe, which is why a small
-    /// library showed the same two posters under Top Picks, Binge Next, Favorites,
-    /// and Rediscover at once. Every episode shares its series identity so only the
-    /// most recent representative can appear anywhere in the Home feed.
     private static func displayIdentity(_ item: MediaItem) -> String {
-        if item.isSeries {
-            let show = (item.seriesTitle ?? item.title).normalizedIdentity
-            return "series:\(show)"
-        }
-        let year = item.metadata.year.map(String.init) ?? ""
-        return "title:\(item.title.normalizedIdentity)|\(year)"
-    }
-}
-
-private extension String {
-    var normalizedIdentity: String {
-        folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        LibraryMutationPolicy.visibleIdentity(item)
     }
 }
 

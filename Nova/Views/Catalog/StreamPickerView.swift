@@ -229,7 +229,6 @@ struct StreamPickerView: View {
         }
     }
 
-
     /// A one-tap minimum-quality chip. Any clears the minimum quality.
     private func qualityChip(_ quality: StreamQuality?, label: String) -> some View {
         let isActive = minQuality == quality
@@ -657,6 +656,9 @@ struct StreamPickerView: View {
                     .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 6) {
+                    Text("Source: \(stream.addonName) · \(expectedPlayer(for: stream)) · Subtitles unknown until playback")
+                        .font(.appFont(13))
+                        .foregroundStyle(Theme.Colors.textSecondary)
                     // "Previously used" marker: if this is the exact stream the user
                     // last played for this title, show when — e.g. "Used 6 hrs ago".
                     if let entry = previousEntry, entry.stream.id == stream.id {
@@ -744,6 +746,13 @@ struct StreamPickerView: View {
         .accessibilityLabel("Play \(stream.rawTitle)")
         .accessibilityValue([stream.quality.rawValue, stream.addonName, stream.isCached ? "Cached" : "Not verified cached", stream.sizeDisplay ?? "Size unknown", StreamRanker.confidence(stream).rawValue].joined(separator: ", "))
         .accessibilityHint("Opens this source. Nova tries another source if it cannot play.")
+    }
+
+    private func expectedPlayer(for stream: StreamOption) -> String {
+        guard let url = stream.url else { return "Player route unknown until link resolution" }
+        let preview = MediaItem(title: catalog.title, sourceType: .directURL, playbackURL: url)
+        let name = PlaybackEngineRouter.shouldUseVLC(for: preview, preference: settings.builtInPlayer) ? "VLC" : "Apple Player"
+        return "Expected \(name) for listed URL; route can change after resolution"
     }
 
     /// A single "Best Match" badge. Positive labels use the accent; the low-seeders
@@ -1063,7 +1072,6 @@ struct StreamPickerView: View {
         filteredStreams.first { !deadStreamIDs.contains($0.id) && (!settings.requireCachedStreams || $0.isCached) }
     }
 }
-
 
 // MARK: - Stream quality chips (boxd vibe)
 // At-a-glance quality marks (HDR / Dolby Vision / audio format / channels / codec)

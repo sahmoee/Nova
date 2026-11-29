@@ -106,4 +106,35 @@ enum DeepLink: Equatable {
         return components.url
     }
 
+    /// The fragment contains a one-time decrypting secret. It never goes in an
+    /// HTTPS request, query string, analytics event, or persistent preference.
+    static func setupURL(for raw: String) -> URL? {
+        guard let code = encryptedSetupCode(raw) else { return nil }
+        var parts = URLComponents()
+        parts.scheme = "nova"
+        parts.host = "setup"
+        parts.fragment = code
+        return parts.url
+    }
+
+    static func setupCode(from url: URL) -> String? {
+        guard url.absoluteString.utf8.count <= 150,
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "nova", parts.host?.lowercased() == "setup",
+              parts.port == nil, parts.user == nil, parts.password == nil,
+              parts.path.isEmpty || parts.path == "/", parts.query == nil,
+              let token = parts.fragment else { return nil }
+        return encryptedSetupCode(token)
+    }
+
+    private static func encryptedSetupCode(_ raw: String) -> String? {
+        let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = code.split(separator: "~", omittingEmptySubsequences: false)
+        guard code.utf8.count == 53, parts.count == 2,
+              parts[0].range(of: "^[A-Za-z2-9]{8}$", options: .regularExpression) != nil,
+              let key = Data(base64Encoded: String(parts[1])), key.count == 32,
+              key.base64EncodedString() == parts[1] else { return nil }
+        return parts[0].uppercased() + "~" + parts[1]
+    }
+
 }

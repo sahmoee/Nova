@@ -8,20 +8,16 @@
 //
 
 import Foundation
-#if DEBUG
 import CloudKit
-#endif
 
 @MainActor
 final class PlaybackProgressStore: ObservableObject {
 
     private unowned let library: LibraryStore
-    #if DEBUG
     private var cloudPlayback: CloudPlaybackSync?
     private var openingCloudPlayback = false
     private var libraryRecordSnapshot: [String: CloudLibraryRecord] = [:]
     private var cloudLibraryApplyTask: Task<Void, Never>?
-    #endif
     /// Uptime of the last library write per title, used to coalesce the players'
     /// five-second safety checkpoints.
     private var lastWriteUptime: [String: TimeInterval] = [:]
@@ -33,25 +29,37 @@ final class PlaybackProgressStore: ObservableObject {
         self.library = library
     }
 
-    #if DEBUG
-    /// Launch with -NovaCloudPlaybackPilot YES to exercise the development container.
     func refreshCloudPlayback() async {
-        guard UserDefaults.standard.bool(forKey: "NovaCloudPlaybackPilot"),
-              !openingCloudPlayback,
+        #if DEBUG
+        guard UserDefaults.standard.bool(forKey: "NovaCloudPlaybackPilot") else { return }
+        #endif
+        guard !openingCloudPlayback,
               !CloudSync.shared.isPaused(.history),
               !CloudSync.shared.isPaused(.library) else { return }
         openingCloudPlayback = true
         defer { openingCloudPlayback = false }
-        if let cloudPlayback {
-            if await cloudPlayback.refresh(importLegacy: legacyPlaybackCheckpoints) {
-                activateRecordSync(cloudPlayback)
-            }
-            return
-        }
         let container = CKContainer(identifier: "iCloud.com.nova.ios")
         do {
             let account = try await container.userRecordID()
             let accountKey = CloudPlaybackSync.recordName(for: account.recordName)
+            let ownerKey = "nova.cloudPlayback.owner"
+            let defaults = UserDefaults.standard
+            if let owner = defaults.string(forKey: ownerKey), owner != accountKey {
+                library.usesRecordPlayback = false
+                library.usesRecordLibrary = false
+                library.playbackDidPersist = nil
+                library.libraryDidReceiveCloud = nil
+                library.libraryRecordsDidPersist = nil
+                cloudPlayback = nil
+                return
+            }
+            if let cloudPlayback {
+                if await cloudPlayback.refresh(importLegacy: legacyPlaybackCheckpoints) {
+                    activateRecordSync(cloudPlayback)
+                }
+                return
+            }
+            defaults.set(accountKey, forKey: ownerKey)
             let support = try FileManager.default.url(for: .applicationSupportDirectory,
                                                       in: .userDomainMask, appropriateFor: nil, create: true)
             let sync = try CloudPlaybackSync(
@@ -86,13 +94,14 @@ final class PlaybackProgressStore: ObservableObject {
         let deletedAt = max(cloud.deletionDate(.history), cloud.deletionDate(.library))
         var checkpoints: [String: CloudPlaybackSync.Checkpoint] = [:]
         for item in library.items where item.sourceType != .liveTV {
-            guard let played = item.lastPlayedDate, played.timeIntervalSince1970 > deletedAt,
+            guard item.playbackFreshness > deletedAt,
                   item.lastPlayedPosition.isFinite, item.lastPlayedPosition >= 0 else { continue }
+            let revision = Date(timeIntervalSince1970: item.playbackFreshness)
             let name = CloudPlaybackSync.recordName(for: item.contentKey)
-            if let existing = checkpoints[name], existing.revision >= played { continue }
+            if let existing = checkpoints[name], existing.revision >= revision { continue }
             let checkpoint = CloudPlaybackSync.Checkpoint(
                 position: item.lastPlayedPosition, duration: MediaReliabilityPolicy.validDuration(item.duration),
-                lastPlayed: played, revision: played, operation: item.id)
+                lastPlayed: item.lastPlayedDate, revision: revision, operation: item.id)
             checkpoints[name] = checkpoint
             addHistoryEvent(for: item, name: name, checkpoint: checkpoint, into: &checkpoints)
         }
@@ -163,9 +172,10 @@ final class PlaybackProgressStore: ObservableObject {
               checkpoint.revision.timeIntervalSince1970 > CloudSync.shared.deletionDate(.library),
               var item = library.items.first(where: { CloudPlaybackSync.recordName(for: $0.contentKey) == name })
         else { return }
-        guard item.lastPlayedDate.map({ $0 <= checkpoint.revision }) ?? true else { return }
+        guard item.playbackFreshness <= checkpoint.revision.timeIntervalSince1970 else { return }
         item.lastPlayedPosition = checkpoint.position
         item.lastPlayedDate = checkpoint.lastPlayed
+        item.playbackRevision = checkpoint.revision.timeIntervalSince1970
         if let duration = MediaReliabilityPolicy.validDuration(checkpoint.duration) {
             item.duration = duration
         }
@@ -177,7 +187,9 @@ final class PlaybackProgressStore: ObservableObject {
               item.lastPlayedPosition.isFinite, item.lastPlayedPosition >= 0 else { return }
         let checkpoint = CloudPlaybackSync.Checkpoint(
             position: item.lastPlayedPosition, duration: item.duration,
-            lastPlayed: item.lastPlayedDate, revision: item.lastPlayedDate ?? Date(), operation: UUID())
+            lastPlayed: item.lastPlayedDate,
+            revision: item.playbackFreshness > 0 ? Date(timeIntervalSince1970: item.playbackFreshness) : Date(),
+            operation: UUID())
         let name = CloudPlaybackSync.recordName(for: item.contentKey)
         var changes = [name: checkpoint]
         addHistoryEvent(for: item, name: name, checkpoint: checkpoint, into: &changes)
@@ -193,7 +205,6 @@ final class PlaybackProgressStore: ObservableObject {
         let eventName = CloudPlaybackSync.recordName(for: "history:\(name):\(played.timeIntervalSince1970)")
         changes[eventName] = event
     }
-    #endif
 
     /// The players' background safety checkpoint. Writing the whole library every
     /// five seconds re-encoded it, pushed it to iCloud and re-rendered every library

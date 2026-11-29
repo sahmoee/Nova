@@ -32,6 +32,15 @@ struct KeychainStore {
 }
 enum Coders { static var encoder: JSONEncoder { JSONEncoder() }; static var decoder: JSONDecoder { JSONDecoder() } }
 enum AppNetworking { static let shared = URLSession(configuration: .ephemeral) }
+@MainActor final class CloudSync {
+    static let shared = CloudSync()
+    let externalChange = PassthroughSubject<Set<String>, Never>()
+    var values: [String: Data] = [:]
+    var storedKeys: [String] { Array(values.keys) }
+    func data(forKey key: String) -> Data? { values[key] }
+    func setData(_ data: Data, forKey key: String) { values[key] = data }
+}
+
 
 actor FakeMediaClient: MediaServerIndexing {
     var indexCalls = 0, authCalls = 0
@@ -179,10 +188,17 @@ actor FakeMediaClient: MediaServerIndexing {
         defer { defaults.removePersistentDomain(forName: suite) }
         let library = LibraryStore(), fake = FakeMediaClient(), vault = MemoryCredentials()
         var clock: TimeInterval = 0
-        let store = MediaServerStore(library: library, client: fake, defaults: defaults, credentials: vault.access, uptime: { clock })
+        let cloud = CloudSync()
+        let store = MediaServerStore(library: library, client: fake, defaults: defaults, credentials: vault.access, uptime: { clock }, cloud: cloud)
         connection.selectedLibraryIDs = ["movies", "music"]
         try store.save(connection, secret: "synthetic-only")
         check(store.connections.count == 1 && vault.writes == 1, "Configured secret persists through injected credential owner")
+        let cloudKey = "cloud.mediaServer.v1." + connection.id.uuidString
+        let metadata = try JSONSerialization.jsonObject(with: cloud.values[cloudKey]!) as! [String: Any]
+        check(metadata["deleted"] as? Bool == false &&
+              !String(decoding: cloud.values[cloudKey]!, as: UTF8.self).contains("synthetic-only"),
+              "Cloud metadata publishes without the server bearer token")
+
         func waitFor(_ index: Int, auth: Int = 0) async {
             for _ in 0..<100_000 {
                 let counts = await fake.counts(); if counts.0 >= index && counts.1 >= auth { return }; await Task.yield()
@@ -232,6 +248,10 @@ actor FakeMediaClient: MediaServerIndexing {
         await fake.finishIndex(5, result: result)
         do { try await removed.value; preconditionFailure("Removed server reconciled") } catch { checks += 1 }
         check(store.connections.isEmpty && library.snapshots.count == 2, "Removed server is not resurrected by late result")
+        let deletion = try JSONSerialization.jsonObject(with: cloud.values[cloudKey]!) as! [String: Any]
+        check(deletion["deleted"] as? Bool == true && deletion["connection"] == nil,
+              "Removing a server publishes an explicit cloud tombstone")
+
         try store.save(connection, secret: "synthetic")
         let authenticating = Task { try await store.connect(connection, password: "", token: "explicit-synthetic") }
         await waitFor(5, auth: 1)

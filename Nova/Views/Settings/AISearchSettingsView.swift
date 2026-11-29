@@ -1,176 +1,245 @@
-//
-//  AISearchSettingsView.swift
-//  Nova
-//
-//  Configures the search service endpoint and its optional Keychain token.
-//  Provider API keys remain in the Worker's server-side secret store.
-//
-
 import SwiftUI
-#if os(iOS)
-import UIKit
-#endif
 
+/// Nova's hosted AI requires only a family code. Self-hosted service setup
+/// stays available as a separate, explicitly configured option.
 struct AISearchSettingsView: View {
-    @State private var workerURL = AISearchService.workerURLString
-    @State private var workerToken = AppConfig.shared.workerToken ?? ""
-    @State private var showWorkerSetup = false
-    @State private var didCopySetup = false
+    @AppStorage(AISearchService.providerKey) private var providerRaw = AISearchService.provider.rawValue
+    @AppStorage(NovaPortableAISettings.preferenceKey) private var suggestedProvider = ""
+    @AppStorage(SafeMode.key) private var safeMode = false
+
+    @State private var code = ""
+    @State private var unlocking = false
+    @State private var editingCode = false
+    @State private var hasFamilyAccess = false
+    @State private var familyMessage: String?
+    @State private var checking = false
+    @State private var checkPassed = false
+    @State private var connectionMessage: String?
+    @State private var customAddress = ""
+    @State private var customToken = ""
+    @State private var showingAdvanced = false
+
+    private var isHosted: Bool {
+        AISearchService.workerURL?.absoluteString == NovaWorkerConfiguration.defaultBaseURL
+    }
+
+    private var isAISelected: Bool { providerRaw == AIProvider.worker.rawValue }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                Text("AI Search")
-                    .font(Theme.Font.screenTitle())
-                    .screenTitleStyle()
-                    .foregroundStyle(Theme.Colors.textPrimary)
-
-                Text("Describe what you want to watch. Your search is sent to the configured service for title suggestions. You can use Nova's default service or your own HTTPS Worker.")
-                    .font(.appFont(19))
-                    .foregroundStyle(Theme.Colors.textSecondary)
-
-                Text("Worker URL")
-                    .font(.appFont(17, weight: .semibold))
-                    .foregroundStyle(Theme.Colors.textPrimary)
-                HStack(spacing: Theme.Spacing.sm) {
-                    TextField(NovaWorkerConfiguration.exampleBaseURL, text: $workerURL)
-                        .textFieldStyle(.plain)
-                        #if os(iOS)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .textSelection(.enabled)
-                        #endif
-                        .padding(Theme.Spacing.md)
-                        .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous))
+            VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("AI & Family")
+                        .font(.system(.largeTitle, design: .rounded).weight(.bold))
                         .foregroundStyle(Theme.Colors.textPrimary)
-                        .onChange(of: workerURL) { _, newValue in
-                            AISearchService.workerURLString = newValue
-                        }
-                    #if os(iOS)
-                    PasteButton(text: $workerURL) { pasted in
-                        AISearchService.workerURLString = pasted
-                    }
-                    #endif
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Find something to watch or build collections with Nova AI. Enter your family code once on each device.")
+                        .font(.body)
+                        .foregroundStyle(Theme.Colors.textSecondary)
                 }
-
-                Text("Worker Token (optional)")
-                    .font(.appFont(17, weight: .semibold))
-                    .foregroundStyle(Theme.Colors.textPrimary)
-                    .padding(.top, Theme.Spacing.sm)
-                SecureField("Bearer token (if your Worker sets NOVA_SHARED_TOKEN)", text: $workerToken)
-                    .textFieldStyle(.plain)
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                    #endif
-                    .padding(Theme.Spacing.md)
-                    .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous))
-                    .foregroundStyle(Theme.Colors.textPrimary)
-                    .onChange(of: workerToken) { _, newValue in
-                        AppConfig.shared.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), for: .workerToken)
-                    }
-                Text("Stored securely in your Keychain and sent as a Bearer token to your Worker. Leave blank if your Worker doesn't require one.")
-                    .font(.appFont(14))
-                    .foregroundStyle(Theme.Colors.textTertiary)
-
-                Label(serviceStatus,
-                      systemImage: NovaWorkerConfiguration.baseURL(workerURL) != nil ? "checkmark.circle" : "exclamationmark.circle")
-                    .font(.appFont(17))
-                    .foregroundStyle(AISearchService.isConfigured ? Theme.Colors.success : Theme.Colors.textTertiary)
-
-                Button {
-                    showWorkerSetup.toggle()
-                } label: {
-                    Label(showWorkerSetup ? "Hide self-hosting setup" : "Advanced: self-host the Worker",
-                          systemImage: "chevron.right.circle")
-                        .font(.appFont(18, weight: .semibold))
-                        .foregroundStyle(Theme.Colors.accent)
+                if safeMode {
+                    Label("Online AI is paused in Safe Mode.", systemImage: "shield")
+                        .foregroundStyle(Theme.Colors.warning)
                 }
-                .novaRowStyle()
-
-                if showWorkerSetup { workerInstructions }
+                familyAccess
+                searchMode
+                advanced
             }
+            .frame(maxWidth: 780, alignment: .leading)
             .padding(.horizontal, Theme.Spacing.edge)
-            .padding(.bottom, Theme.Spacing.xl)
-            .frame(maxWidth: Theme.contentMaxWidth(1000), alignment: .leading)
+            .padding(.vertical, Theme.Spacing.lg)
+            .frame(maxWidth: .infinity)
         }
         .background(Theme.Colors.appBackground.ignoresSafeArea())
         .dismissKeyboardOnTap()
+        .onAppear {
+            hasFamilyAccess = AISearchService.hasFamilyAccess
+            if !isHosted {
+                customAddress = AISearchService.workerURLString
+                customToken = AISearchService.tokenForCurrentWorker ?? ""
+            }
+        }
+        .onChange(of: safeMode) { _, _ in resetFeedback() }
+        .onDisappear { code = "" }
     }
 
-    private var workerInstructions: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-            instruction(1, "Clone the UnifiedWorker repository and run npm ci.")
-            instruction(2, "Set ANTHROPIC_API_KEY with Wrangler. Optionally set NOVA_SHARED_TOKEN and enter the same token above.")
-            instruction(3, "Run npm run check, then deploy your own Worker and paste its /nova endpoint above.")
-
-            HStack {
-                Text("Worker setup commands")
-                    .font(.appFont(16, weight: .semibold))
-                    .foregroundStyle(Theme.Colors.textPrimary)
-                Spacer()
-                #if os(iOS)
-                Button {
-                    UIPasteboard.general.string = workerSetupCommands
-                    didCopySetup = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { didCopySetup = false }
-                } label: {
-                    Label(didCopySetup ? "Copied" : "Copy",
-                          systemImage: didCopySetup ? "checkmark" : "doc.on.doc")
-                        .font(.appFont(15, weight: .semibold))
-                        .foregroundStyle(didCopySetup ? Theme.Colors.success : Theme.Colors.accent)
+    private var familyAccess: some View {
+        card("Nova AI", icon: "sparkles") {
+            if hasFamilyAccess && !editingCode {
+                Label("Family access saved on this device", systemImage: "checkmark.circle")
+                    .foregroundStyle(Theme.Colors.success)
+                if !isAISelected || !isHosted {
+                    Button("Use Nova AI") {
+                        AISearchService.useHostedWorkerForSharedSetup()
+                        suggestedProvider = ""
+                        resetFeedback()
+                    }
+                    .buttonStyle(NovaChipButtonStyle(providesSurface: true))
                 }
-                .buttonStyle(.plain)
-                #endif
-            }
-            ScrollView(.horizontal, showsIndicators: true) {
-                Text(workerSetupCommands)
-                    .font(.system(size: 13, design: .monospaced))
+                Button("Enter a new family code") {
+                    editingCode = true
+                    resetFeedback()
+                }
+                .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+            } else {
+                Text("Use the four-digit code from your household. No ChatGPT account or API key needed.")
                     .foregroundStyle(Theme.Colors.textSecondary)
+                SecureField("Family code", text: $code)
+                    .accessibilityLabel("Four-digit family code")
                     #if os(iOS)
-                    .textSelection(.enabled)
+                    .keyboardType(.numberPad)
                     #endif
-                    .padding(Theme.Spacing.md)
+                    .padding(12)
+                    .background(Theme.Colors.appBackground, in: RoundedRectangle(cornerRadius: 12))
+                    .frame(maxWidth: 320, alignment: .leading)
+                    .disabled(unlocking || safeMode)
+                Button(unlocking ? "Checking code…" : "Unlock Nova AI") { unlock() }
+                    .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                    .disabled(unlocking || safeMode || !NovaFamilyAccess.isValidCode(code))
+                if editingCode && hasFamilyAccess {
+                    Button("Cancel") {
+                        code = ""
+                        editingCode = false
+                        resetFeedback()
+                    }
+                    .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                    .disabled(unlocking)
+                }
             }
-            .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-
-            Text("Your key lives only in your Worker's secrets and is never sent to or stored by Nova.")
-                .font(.appFont(14))
-                .foregroundStyle(Theme.Colors.textTertiary)
+            if let familyMessage {
+                Label(familyMessage, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(Theme.Colors.warning)
+            }
         }
     }
 
-    private var serviceStatus: String {
-        if SafeMode.isOn { return "Search is paused in Safe Mode" }
-        return NovaWorkerConfiguration.baseURL(workerURL) != nil
-            ? "Service address saved · connection checked when you search"
-            : "Enter an HTTPS address without credentials, a query, or a fragment"
-    }
-
-    private func instruction(_ n: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: Theme.Spacing.sm) {
-            Text("\(n)")
-                .font(.appFont(15, weight: .bold))
-                .foregroundStyle(Theme.Colors.onAccent)
-                .frame(width: 26, height: 26)
-                .background(Theme.Colors.accent, in: Circle())
-            Text(text)
-                .font(.appFont(17))
+    private var searchMode: some View {
+        card("Search mode", icon: "magnifyingglass") {
+            Text(isAISelected ? (isHosted ? "Nova AI selected" : "Custom service selected") : "Local Search selected")
+                .fontWeight(.semibold)
+            Text("Local Search finds titles already in your library and works offline.")
                 .foregroundStyle(Theme.Colors.textSecondary)
+            if isAISelected {
+                Button("Switch to Local Search") {
+                    AISearchService.provider = .local
+                    resetFeedback()
+                }
+                .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                .disabled(unlocking || checking)
+                if !isHosted || hasFamilyAccess {
+                    Button(checking ? "Checking…" : "Test AI connection") { testConnection() }
+                        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                        .disabled(safeMode || checking || unlocking)
+                }
+            }
+            if let connectionMessage {
+                Label(connectionMessage, systemImage: checkPassed ? "checkmark.circle" : "info.circle")
+                    .foregroundStyle(checkPassed ? Theme.Colors.success : Theme.Colors.textSecondary)
+            }
         }
     }
 
-    private var workerSetupCommands: String {
-        """
-        git clone https://github.com/sahmoee/UnifiedWorker.git
-        cd UnifiedWorker
-        npm ci
-        npx wrangler secret put ANTHROPIC_API_KEY
-        # Optional but recommended for private access:
-        npx wrangler secret put NOVA_SHARED_TOKEN
-        npm run check
-        npm run deploy
-        """
+    private var advanced: some View {
+        card("Advanced", icon: "slider.horizontal.3") {
+            Button(showingAdvanced ? "Hide custom service" : "Configure a custom service") {
+                showingAdvanced.toggle()
+            }
+            .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+            if showingAdvanced {
+                Text("Only use this if you run a Nova-compatible AI service. The address and token stay on this device.")
+                    .foregroundStyle(Theme.Colors.textSecondary)
+                TextField("HTTPS service address", text: $customAddress)
+                    #if os(iOS)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    #endif
+                    .padding(12)
+                    .background(Theme.Colors.appBackground, in: RoundedRectangle(cornerRadius: 12))
+                SecureField("Custom service token (optional)", text: $customToken)
+                    .padding(12)
+                    .background(Theme.Colors.appBackground, in: RoundedRectangle(cornerRadius: 12))
+                Button("Save and use custom service") { saveCustomService() }
+                    .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                    .disabled(unlocking || checking)
+            }
+        }
+    }
+
+    private func card<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(title, systemImage: icon)
+                .font(.system(.title3, design: .rounded).weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .foregroundStyle(Theme.Colors.textPrimary)
+        .padding(Theme.Spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+    }
+
+    private func resetFeedback() {
+        familyMessage = nil
+        connectionMessage = nil
+        checkPassed = false
+    }
+
+    private func unlock() {
+        guard !unlocking, !checking, !safeMode else { return }
+        let enteredCode = code
+        code = ""
+        unlocking = true
+        resetFeedback()
+        Task {
+            defer { unlocking = false }
+            do {
+                try await AISearchService.unlockFamilyAccess(code: enteredCode)
+                AISearchService.useHostedWorkerForSharedSetup()
+                suggestedProvider = ""
+                hasFamilyAccess = true
+                editingCode = false
+                checkPassed = true
+                connectionMessage = "Family access verified. Nova AI is ready."
+            } catch {
+                familyMessage = (error as? NovaFamilyAccess.Error)?.errorDescription
+                    ?? (error as? AISearchError)?.errorDescription
+                    ?? "Couldn’t save family access. Try again."
+            }
+        }
+    }
+
+    private func testConnection() {
+        guard !checking, !unlocking, !safeMode else { return }
+        checking = true
+        resetFeedback()
+        Task {
+            defer { checking = false }
+            do {
+                try await AISearchService.testConnection()
+                checkPassed = true
+                connectionMessage = "Connection verified. No search was run."
+            } catch {
+                if (error as? AISearchError) == .familyAccessRequired {
+                    hasFamilyAccess = false
+                    editingCode = true
+                }
+                connectionMessage = (error as? AISearchError)?.errorDescription
+                    ?? "Couldn’t verify the connection. Try again."
+            }
+        }
+    }
+
+    private func saveCustomService() {
+        resetFeedback()
+        guard let base = NovaWorkerConfiguration.baseURL(customAddress), !customAddress.isEmpty,
+              base.absoluteString != NovaWorkerConfiguration.defaultBaseURL,
+              AISearchService.saveWorkerConfiguration(address: base.absoluteString, token: customToken) else {
+            connectionMessage = "Enter a valid HTTPS address for your own Nova-compatible service."
+            return
+        }
+        AISearchService.provider = .worker
+        suggestedProvider = ""
+        connectionMessage = "Custom service saved. Test the connection before searching."
     }
 }

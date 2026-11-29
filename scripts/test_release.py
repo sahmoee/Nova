@@ -32,6 +32,30 @@ class ReleaseChecks(unittest.TestCase):
     def testEmbeddedVersionMismatch(self):
         self.write(self.app / "PlugIns/Widget.appex", {"CFBundleVersion": "33"})
         with self.assertRaisesRegex(ValueError, "build numbers"): release.validate_archive(self.root, ["27A266a"])
+    def testTopShelfDeclaresArm64InSource(self):
+        with (release.ROOT / "NovaTopShelf" / "Info.plist").open("rb") as f:
+            info = plistlib.load(f)
+        self.assertIn("arm64", info.get("UIRequiredDeviceCapabilities", []))
+    @patch.object(release.subprocess, "run")
+    def testArchivedTopShelfMissingArm64IsRejected(self, run):
+        self.write(self.app, {"DTPlatformName": "appletvos"})
+        self.write(self.app / "PlugIns/Shelf.appex",
+                   {"DTPlatformName": "appletvos", "CFBundleIdentifier": "com.nova.app.tvos.topshelf"})
+        with self.assertRaisesRegex(ValueError, "arm64"):
+            release.validate_archive(self.root, ["27A266a"])
+        run.assert_not_called()
+
+    @patch.object(release.subprocess, "run")
+    def testMacRootOnlySignatureResourcesAreRejected(self, run):
+        (self.app / "Info.plist").unlink()
+        self.write(self.app, {"DTPlatformName": "macosx"}, mac=True)
+        signature = self.app / "Contents/_CodeSignature/CodeResources"
+        signature.parent.mkdir()
+        signature.write_bytes(b"test")
+        signature.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "non-root"):
+            release.validate_archive(self.root, ["27A266a"])
+        run.assert_not_called()
     def testUnapprovedToolchain(self):
         with self.assertRaisesRegex(ValueError, "unapproved"): release.validate_archive(self.root, ["27A999"])
     def testSimulatorRejected(self):

@@ -13,6 +13,7 @@
 //  shared across all providers.
 //
 
+import CryptoKit
 import Foundation
 import UserNotifications
 
@@ -169,7 +170,6 @@ extension TraktClient: TrackingProvider {
     // syncNow, and scrobble already match the protocol.
 }
 
-
 // MARK: - Nova Tracker (first-party; combines the best of Trakt + SIMKL)
 // Talks to the dedicated Nova Tracker backend (Cloudflare Worker + D1). It conforms to
 // TrackingProvider so it runs in the hub beside Trakt/SIMKL during migration, and adds
@@ -179,10 +179,152 @@ extension TraktClient: TrackingProvider {
 // Set the deployed base URL via NovaConfig.json (novaTrackerBaseUrl) or AppConfig. Until a
 // real URL is set, the provider reports not-configured so it stays dormant in the hub.
 
+enum NovaTrackerBackupPreview {
+    static func summary(_ data: Data) -> String? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let version = root["version"] as? Int, version == 2 || version == 3 else { return nil }
+        if version == 3 && root["format"] as? String != "nova-tracker-backup" { return nil }
+        let sections = ["items", "states", "ratings", "playback", "history", "lists", "listItems", "recommendationFeedback"]
+        let required = version == 3 ? sections : ["items", "states", "ratings"]
+        let allowed = Set(["version", "exportedAt"] + sections + (version == 3 ? ["format", "counts"] : []))
+        guard Set(root.keys).isSubset(of: allowed),
+              required.allSatisfy({ root[$0] is [[String: Any]] }),
+              sections.allSatisfy({ root[$0] == nil || root[$0] is [[String: Any]] }) else { return nil }
+        let counts = root["counts"] as? [String: Int]
+        if version == 3 {
+            guard let counts, Set(counts.keys) == Set(sections),
+                  sections.allSatisfy({ key in
+                      guard let rows = root[key] as? [[String: Any]], let count = counts[key] else { return false }
+                      return count >= 0 && count == rows.count
+                  }) else { return nil }
+        }
+        let items = (root["items"] as? [Any])?.count ?? 0
+        let history = (root["history"] as? [Any])?.count ?? 0
+        let lists = (root["lists"] as? [Any])?.count ?? 0
+        return "Preview: \(items) titles, \(history) plays, \(lists) lists."
+    }
+}
+
+enum NovaTrackerAccountScope {
+    static func identifier(for token: String) -> String {
+        "sha256-" + SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func legacyIdentifier(for token: String) -> String {
+        Data(token.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "")
+    }
+
+    static func migrateCache(for token: String, defaults: UserDefaults) {
+        let old = "novaTracker.cache.\(legacyIdentifier(for: token))"
+        let new = "novaTracker.cache.\(identifier(for: token))"
+        for field in ["status", "rating", "lastSync", "lastSuccess", "syncIssue"] {
+            let oldKey = "\(old).\(field)"
+            guard let value = defaults.object(forKey: oldKey) else { continue }
+            let newKey = "\(new).\(field)"
+            if defaults.object(forKey: newKey) == nil { defaults.set(value, forKey: newKey) }
+            defaults.removeObject(forKey: oldKey)
+        }
+        let oldKey = "\(old).outbox"
+        let newKey = "\(new).outbox"
+        guard let oldData = defaults.data(forKey: oldKey) else { return }
+        if let newData = defaults.data(forKey: newKey) {
+            let decoder = JSONDecoder()
+            if let legacy = try? decoder.decode([NovaPendingIntent].self, from: oldData),
+               let current = try? decoder.decode([NovaPendingIntent].self, from: newData),
+               let encoded = try? JSONEncoder().encode(legacy.filter({ old in !current.contains { $0.identity == old.identity } }) + current) {
+                defaults.set(encoded, forKey: newKey)
+            } else {
+                // Keep an undecodable legacy outbox under the non-sensitive scope.
+                defaults.set(oldData, forKey: "\(new).outboxLegacyRecovery")
+            }
+        } else {
+            defaults.set(oldData, forKey: newKey)
+        }
+        defaults.removeObject(forKey: oldKey)
+    }
+}
+
+struct LocalTrackerAnnotation: Codable {
+    let reason: String
+    let date: Date
+    private static let key = "nova.tracker.privateAnnotations.v1"
+
+    static func identity(accountScope: String, profileID: UUID, contentID: ContentID) -> String {
+        "\(accountScope)|\(profileID.uuidString)|\(contentID.type.rawValue):\(contentID.stableKey)"
+    }
+
+    static func identity(token: String, profileID: UUID, contentID: ContentID) -> String {
+        identity(accountScope: NovaTrackerAccountScope.identifier(for: token), profileID: profileID, contentID: contentID)
+    }
+
+    static func migrateLegacyScope(for token: String, defaults: UserDefaults = .standard) {
+        let scope = NovaTrackerAccountScope.identifier(for: token)
+        if let data = defaults.data(forKey: key),
+           var annotations = try? JSONDecoder().decode([String: Self].self, from: data) {
+            let legacy = NovaTrackerAccountScope.legacyIdentifier(for: token) + "|"
+            let oldKeys = annotations.keys.filter { $0.hasPrefix(legacy) }
+            if !oldKeys.isEmpty {
+                for old in oldKeys {
+                    let value = annotations.removeValue(forKey: old)
+                    let new = scope + "|" + old.dropFirst(legacy.count)
+                    if annotations[new] == nil { annotations[new] = value }
+                }
+                if let updated = try? JSONEncoder().encode(annotations) { defaults.set(updated, forKey: key) }
+            }
+        }
+    }
+
+    static func load(_ identity: String) -> Self? {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let all = try? JSONDecoder().decode([String: Self].self, from: data) else { return nil }
+        return all[identity]
+    }
+
+    static func save(_ annotation: Self, for identity: String) {
+        let data = UserDefaults.standard.data(forKey: key)
+        var all = data.flatMap { try? JSONDecoder().decode([String: Self].self, from: $0) } ?? [:]
+        all[identity] = annotation
+        UserDefaults.standard.set(try? JSONEncoder().encode(all), forKey: key)
+    }
+
+    static func remove(_ identity: String) {
+        let data = UserDefaults.standard.data(forKey: key)
+        var all = data.flatMap { try? JSONDecoder().decode([String: Self].self, from: $0) } ?? [:]
+        all[identity] = nil
+        UserDefaults.standard.set(try? JSONEncoder().encode(all), forKey: key)
+    }
+}
+
 private struct NovaAccountResponse: Codable { let accountId: String; let token: String }
 private struct NovaStatusListResponse: Codable { let items: [NovaStatusItem] }
 private struct NovaStatusItem: Codable {
     let tmdb: Int?; let imdb: String?; let title: String?; let year: Int?; let media_type: String?
+}
+
+/// A durable absolute intent. It deliberately contains no account identifier or
+/// title/note text: the enclosing UserDefaults key is token-account scoped, and
+/// the server already has the title record. Keeping the desired final value lets
+/// offline changes coalesce safely (including rating/status clears).
+private struct NovaPendingIntent: Codable, Equatable {
+    enum Kind: String, Codable { case status, rating }
+    let kind: Kind
+    let key: String
+    let mediaType: String
+    let status: String?
+    let rating: Int?
+    let season: Int?
+    let episode: Int?
+    /// Missing only for pre-upgrade queued edits. Never generated while decoding.
+    let revision: String?
+
+    var identity: String { "\(kind.rawValue)|\(key)|\(season ?? -1)|\(episode ?? -1)" }
+
+    init(kind: Kind, key: String, mediaType: String, status: String?, rating: Int?,
+         season: Int?, episode: Int?, revision: String? = UUID().uuidString) {
+        self.kind = kind; self.key = key; self.mediaType = mediaType
+        self.status = status; self.rating = rating; self.season = season
+        self.episode = episode; self.revision = revision
+    }
 }
 
 actor NovaTrackingProvider {
@@ -192,6 +334,13 @@ actor NovaTrackingProvider {
     private let decoder = JSONDecoder()
     private let config = AppConfig.shared
     private let defaults: UserDefaults
+    static let cloudIdentityKey = "novaTracker.cloudIdentity.v1"
+    private var accountRevision = 0
+    private var syncTask: Task<Void, Never>?
+    private var syncPending = false
+    private var accountRegistration: (revision: Int, task: Task<Bool, Never>)?
+    private var resolvedAccountScope: (token: String, identifier: String)?
+    private var sendingIntents = Set<String>()
 
     init(session: URLSession = AppNetworking.shared, defaults: UserDefaults = .standard) {
         self.session = session
@@ -214,18 +363,22 @@ actor NovaTrackingProvider {
         // iCloud KVS identity arrives, link/merge it in place so iPhone, iPad, and
         // Apple TV converge without requiring a CloudKit capability or build flag.
         if !isAuthenticated, !(await registerAnonymous()) { return false }
-        await linkCloudIdentityIfNeeded()
-        return isAuthenticated
+        return await linkCloudIdentityIfNeeded() && isAuthenticated
     }
 
-    private func linkCloudIdentityIfNeeded() async {
-        guard let base, let token else { return }
-        let external = await MainActor.run { () -> String in
-            let key = "novaTracker.cloudIdentity.v1"
+    private func linkCloudIdentityIfNeeded() async -> Bool {
+        guard let base, let token else { return false }
+        let linkedKey = "novaTracker.linkedCloudIdentity.v1"
+        let linkedIdentity = defaults.string(forKey: linkedKey)
+        let revision = accountRevision
+        let sourceScope = accountScope
+        let external = await MainActor.run { () -> String? in
+            let key = Self.cloudIdentityKey
             CloudSync.shared.pull()
             if let existing = CloudSync.shared.string(forKey: key), !existing.isEmpty {
                 return existing
             }
+            guard linkedIdentity == nil else { return nil }
             // 256 bits of opaque entropy. It identifies only this iCloud KVS account;
             // it contains no email, Apple ID, device name, or other personal detail.
             let generated = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -234,8 +387,8 @@ actor NovaTrackingProvider {
             CloudSync.shared.flush()
             return generated
         }
-        let linkedKey = "novaTracker.linkedCloudIdentity.v1"
-        if defaults.string(forKey: linkedKey) == external { return }
+        guard let external, self.token == token, accountRevision == revision else { return false }
+        if let linkedIdentity { return linkedIdentity == external }
         var req = URLRequest(url: base.appendingPathComponent("v1/account/link"))
         req.httpMethod = "POST"; req.timeoutInterval = 20
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -243,29 +396,77 @@ actor NovaTrackingProvider {
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["provider": "icloud-kvs-v1", "externalId": external])
         guard let (data, resp) = try? await session.data(for: req),
               (resp as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true,
-              let acct = try? decoder.decode(NovaAccountResponse.self, from: data) else { return }
+              let acct = try? decoder.decode(NovaAccountResponse.self, from: data) else { return true }
+        guard self.token == token, accountRevision == revision else { return false }
         config.set(acct.token, for: .novaTrackerToken)
+        accountRevision += 1
+        migratePendingIntents(from: sourceScope)
         defaults.set(external, forKey: linkedKey)
+        return true
     }
 
     private func registerAnonymous() async -> Bool {
-        guard let url = base?.appendingPathComponent("v1/account") else { return false }
+        guard !isAuthenticated else { return true }
+        if let pending = accountRegistration { return await pending.task.value }
+        let revision = accountRevision
+        let task = Task { await performRegistration(revision: revision) }
+        accountRegistration = (revision, task)
+        return await task.value
+    }
+
+    private func performRegistration(revision: Int) async -> Bool {
+        defer {
+            if accountRegistration?.revision == revision { accountRegistration = nil }
+        }
+        guard accountRevision == revision, let url = base?.appendingPathComponent("v1/account") else { return false }
         var req = URLRequest(url: url); req.httpMethod = "POST"; req.timeoutInterval = 20
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         guard let (data, resp) = try? await session.data(for: req),
               (resp as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true,
               let acct = try? decoder.decode(NovaAccountResponse.self, from: data) else { return false }
+        guard !Task.isCancelled, accountRevision == revision, !isAuthenticated, !acct.token.isEmpty else { return false }
         config.set(acct.token, for: .novaTrackerToken)
+        accountRevision += 1
         return true
     }
 
     // MARK: - Offline cache + delta sync
 
-    private var cacheKeyPrefix: String { "novaTracker.cache" }
+    /// A digest keeps an account's cached state and pending intents isolated
+    /// without storing credentials in preference keys.
+    private var accountScope: String {
+        guard let token, !token.isEmpty else { return "unbound" }
+        if let resolvedAccountScope, resolvedAccountScope.token == token { return resolvedAccountScope.identifier }
+        let identifier = NovaTrackerAccountScope.identifier(for: token)
+        NovaTrackerAccountScope.migrateCache(for: token, defaults: defaults)
+        resolvedAccountScope = (token, identifier)
+        return identifier
+    }
+    private var cacheKeyPrefix: String { "novaTracker.cache.\(accountScope)" }
+
+    func syncHealth() -> NovaTrackerSyncHealth {
+        let value = defaults.double(forKey: "\(cacheKeyPrefix).lastSuccess")
+        return NovaTrackerSyncHealth(lastSuccess: value > 0 ? Date(timeIntervalSince1970: value) : nil,
+                                     pending: pendingIntents().count,
+                                     issue: defaults.string(forKey: "\(cacheKeyPrefix).syncIssue"))
+    }
+
+    private func recordSyncIssue(_ issue: String?) {
+        if let issue { defaults.set(issue, forKey: "\(cacheKeyPrefix).syncIssue") }
+        else { defaults.removeObject(forKey: "\(cacheKeyPrefix).syncIssue") }
+    }
     private func contentCacheKey(_ c: ContentID) -> String? {
-        if let t = c.tmdb { return "tmdb:\(t)" }
-        if let i = c.imdb { return "imdb:\(i)" }
+        let type = c.type == .series ? "show" : "movie"
+        if let t = c.tmdb { return "tmdb:\(type):\(t)" }
+        if let i = c.imdb { return "imdb:\(type):\(i)" }
         return nil
+    }
+
+    private func typedKey(_ key: String, mediaType: String?) -> String? {
+        guard let mediaType, mediaType == "movie" || mediaType == "show" else { return nil }
+        let parts = key.split(separator: ":", maxSplits: 2).map(String.init)
+        guard parts.count >= 2, parts[0] == "tmdb" || parts[0] == "imdb" else { return nil }
+        return parts.count == 3 ? key : "\(parts[0]):\(mediaType):\(parts[1])"
     }
     private func cachedStatuses() -> [String: String] {
         defaults.dictionary(forKey: "\(cacheKeyPrefix).status") as? [String: String] ?? [:]
@@ -284,24 +485,203 @@ actor NovaTrackingProvider {
         defaults.set(d, forKey: "\(cacheKeyPrefix).rating")
     }
 
-    /// Pull everything changed since the last sync into the local cache. Best-effort.
-    func sync() async {
-        guard await ensureAccount(), let base else { return }
-        let since = defaults.double(forKey: "\(cacheKeyPrefix).lastSync")
-        var comps = URLComponents(url: base.appendingPathComponent("v1/sync/pull"), resolvingAgainstBaseURL: false)
-        comps?.queryItems = [URLQueryItem(name: "since", value: String(Int(since)))]
-        guard let url = comps?.url else { return }
-        var req = URLRequest(url: url); req.timeoutInterval = 25
-        for (k, v) in authHeaders() { req.setValue(v, forHTTPHeaderField: k) }
-        guard let (data, resp) = try? await session.data(for: req),
-              (resp as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true,
-              let pull = try? decoder.decode(NovaPullResponse.self, from: data) else { return }
-        for row in pull.statuses ?? [] { writeCachedStatus(row.key, row.status) }
-        for row in pull.ratings ?? [] { writeCachedRating(row.key, row.rating) }
-        defaults.set(pull.now ?? Date().timeIntervalSince1970 * 1000, forKey: "\(cacheKeyPrefix).lastSync")
+    private func pendingIntents() -> [NovaPendingIntent] {
+        guard let data = defaults.data(forKey: "\(cacheKeyPrefix).outbox") else { return [] }
+        return ((try? JSONDecoder().decode([NovaPendingIntent].self, from: data)) ?? []).map { old in
+            guard let key = typedKey(old.key, mediaType: old.mediaType), key != old.key else { return old }
+            return NovaPendingIntent(kind: old.kind, key: key, mediaType: old.mediaType,
+                                     status: old.status, rating: old.rating, season: old.season, episode: old.episode,
+                                     revision: old.revision)
+        }
     }
 
-    func signOut() { config.set(nil, for: .novaTrackerToken) }
+    private func storePending(_ intents: [NovaPendingIntent]) {
+        defaults.set(try? JSONEncoder().encode(intents), forKey: "\(cacheKeyPrefix).outbox")
+    }
+
+    /// Persist before mutating the visible cache. A later absolute action replaces
+    /// the previous one for exactly the same account/title/episode tuple.
+    private func enqueue(_ intent: NovaPendingIntent) {
+        var intents = pendingIntents()
+        intents.removeAll { $0.identity == intent.identity }
+        intents.append(intent)
+        storePending(intents)
+    }
+
+    private func acknowledge(_ intent: NovaPendingIntent) {
+        // Equal values can be separate user edits (A → B → A).
+        storePending(pendingIntents().filter {
+            !($0.identity == intent.identity && $0.revision == intent.revision)
+        })
+    }
+
+    private func hasPending(kind: NovaPendingIntent.Kind, key: String) -> Bool {
+        pendingIntents().contains { $0.kind == kind && $0.key == key && $0.season == nil && $0.episode == nil }
+    }
+
+    private func payload(for intent: NovaPendingIntent) -> [String: Any]? {
+        let pieces = intent.key.split(separator: ":", maxSplits: 2).map(String.init)
+        guard pieces.count >= 2 else { return nil }
+        let value = pieces.last ?? ""
+        let ids: [String: Any] = pieces[0] == "tmdb" ? ["tmdb": Int(value) as Any] : ["imdb": value]
+        if pieces[0] == "tmdb", Int(value) == nil { return nil }
+        var body: [String: Any] = ["ids": ids, "type": intent.mediaType]
+        switch intent.kind {
+        case .status: body["status"] = intent.status
+        case .rating:
+            body["rating"] = intent.rating
+            if let season = intent.season { body["season"] = season }
+            if let episode = intent.episode { body["number"] = episode }
+        }
+        return body
+    }
+
+    /// Only one request for an account/item may be in flight. A newer edit made
+    /// during a request stays queued and is sent after the prior response. The
+    /// bounded pass stops on the first failure; later sync can retry the outbox.
+    private func sendPending(identity: String, sendingToken: String, revision: Int,
+                             firstBody: [String: Any]? = nil,
+                             firstIntentRevision: String? = nil) async -> Bool {
+        let lockKey = "\(accountScope)|\(identity)"
+        guard sendingIntents.insert(lockKey).inserted else { return false }
+        defer { sendingIntents.remove(lockKey) }
+        var firstAccepted = false
+        for attempt in 0..<16 {
+            guard token == sendingToken, accountRevision == revision else { return false }
+            guard let intent = pendingIntents().first(where: { $0.identity == identity }) else { return firstAccepted }
+            let body = (intent.revision == firstIntentRevision ? firstBody : nil) ?? payload(for: intent)
+            guard let body else { return false }
+            let path = intent.kind == .status ? "v1/status" : "v1/rating"
+            let accepted = await post(path, body: body)
+            guard token == sendingToken, accountRevision == revision else { return false }
+            guard accepted else { return false }
+            if attempt == 0 { firstAccepted = true }
+            acknowledge(intent)
+        }
+        return firstAccepted
+    }
+
+    private func flushOutbox() async {
+        guard let sendingToken = token else { return }
+        let revision = accountRevision
+        for intent in pendingIntents() {
+            guard token == sendingToken, accountRevision == revision else { return }
+            _ = await sendPending(identity: intent.identity, sendingToken: sendingToken, revision: revision)
+        }
+    }
+
+    /// Linking is the sole account transition that the provider performs. The
+    /// Worker has confirmed the merge before we move only unsent intents to the
+    /// target scope; cache/cursor values stay isolated and are freshly pulled.
+    private func migratePendingIntents(from sourceScope: String) {
+        guard sourceScope != accountScope,
+              let data = defaults.data(forKey: "novaTracker.cache.\(sourceScope).outbox"),
+              let source = try? JSONDecoder().decode([NovaPendingIntent].self, from: data) else { return }
+        var target = pendingIntents()
+        for intent in source {
+            target.removeAll { $0.identity == intent.identity }
+            target.append(intent)
+        }
+        storePending(target)
+        defaults.removeObject(forKey: "novaTracker.cache.\(sourceScope).outbox")
+    }
+
+    /// Pull everything changed since the last sync into the local cache. Best-effort.
+    func sync() async {
+        syncPending = true
+        if let syncTask {
+            await syncTask.value
+            return
+        }
+        let task = Task {
+            while syncPending {
+                syncPending = false
+                await pullChanges()
+            }
+            syncTask = nil
+        }
+        syncTask = task
+        await task.value
+    }
+
+    private func pullChanges() async {
+        let startingRevision = accountRevision
+        let startingToken = token
+        guard await ensureAccount(), let base else {
+            if accountRevision == startingRevision, token == startingToken {
+                recordSyncIssue("Sign in required or Tracker unavailable")
+            }
+            return
+        }
+        guard let sendingToken = token else { return }
+        let revision = accountRevision
+        await flushOutbox()
+        guard token == sendingToken, accountRevision == revision else { return }
+        let since = defaults.double(forKey: "\(cacheKeyPrefix).lastSync")
+        var statusCursor: String?, ratingCursor: String?, snapshot: Double?, serverNow: Double?
+        var statusesDone = false, ratingsDone = false
+        // Each request is bounded by the provider. A generous guard protects the
+        // app against a broken server cursor without treating partial data as done.
+        for _ in 0..<10_000 where !(statusesDone && ratingsDone) {
+            var items = [URLQueryItem(name: "v", value: "2"), URLQueryItem(name: "since", value: String(Int(since))), URLQueryItem(name: "limit", value: "500")]
+            if let snapshot { items.append(.init(name: "until", value: String(Int(snapshot)))) }
+            let streams = [statusesDone ? nil : "statuses", ratingsDone ? nil : "ratings"].compactMap { $0 }.joined(separator: ",")
+            items.append(.init(name: "streams", value: streams))
+            if let statusCursor { items.append(.init(name: "statusesCursor", value: statusCursor)) }
+            if let ratingCursor { items.append(.init(name: "ratingsCursor", value: ratingCursor)) }
+            var comps = URLComponents(url: base.appendingPathComponent("v1/sync/pull"), resolvingAgainstBaseURL: false)
+            comps?.queryItems = items
+            guard let url = comps?.url else { recordSyncIssue("Invalid sync request"); return }
+            var req = URLRequest(url: url); req.timeoutInterval = 25
+            req.setValue("Bearer \(sendingToken)", forHTTPHeaderField: "Authorization")
+            let data: Data; let resp: URLResponse
+            do { (data, resp) = try await session.data(for: req) }
+            catch {
+                guard token == sendingToken, accountRevision == revision else { return }
+                recordSyncIssue("Offline or connection interrupted"); return
+            }
+            guard token == sendingToken, accountRevision == revision else { return }
+            guard let http = resp as? HTTPURLResponse else { recordSyncIssue("Invalid Tracker response"); return }
+            guard (200...299).contains(http.statusCode) else {
+                recordSyncIssue(http.statusCode == 401 ? "Tracker sign in required" : "Tracker server error (\(http.statusCode))")
+                return
+            }
+            guard let pull = try? decoder.decode(NovaPullResponse.self, from: data),
+                  let responseSnapshot = pull.snapshot else { recordSyncIssue("Invalid Tracker sync data"); return }
+            if let snapshot, snapshot != responseSnapshot { recordSyncIssue("Tracker snapshot changed"); return }
+            snapshot = responseSnapshot
+            if let responseNow = pull.now { serverNow = min(serverNow ?? responseNow, responseNow) }
+            for row in pull.statuses ?? [] {
+                guard let key = row.key.flatMap({ typedKey($0, mediaType: row.mediaType) }),
+                      !hasPending(kind: .status, key: key) else { continue }
+                writeCachedStatus(key, row.status)
+            }
+            for row in pull.ratings ?? [] {
+                guard let key = row.key.flatMap({ typedKey($0, mediaType: row.mediaType) }),
+                      !hasPending(kind: .rating, key: key) else { continue }
+                writeCachedRating(key, row.rating)
+            }
+            statusCursor = pull.statusesNext; ratingCursor = pull.ratingsNext
+            statusesDone = statusCursor == nil; ratingsDone = ratingCursor == nil
+        }
+        guard statusesDone, ratingsDone, let snapshot, let serverNow else {
+            recordSyncIssue("Tracker sync incomplete; retry to continue")
+            return
+        }
+        // Future-dated restored rows may be read now, but the checkpoint must
+        // not jump ahead of normal writes made after this pull.
+        defaults.set(max(0, min(snapshot, serverNow) - 1), forKey: "\(cacheKeyPrefix).lastSync")
+        defaults.set(Date().timeIntervalSince1970, forKey: "\(cacheKeyPrefix).lastSuccess")
+        recordSyncIssue(pendingIntents().isEmpty ? nil : "Pending changes will retry")
+    }
+
+    func signOut() {
+        accountRevision += 1
+        accountRegistration?.task.cancel()
+        accountRegistration = nil
+        resolvedAccountScope = nil
+        config.set(nil, for: .novaTrackerToken)
+    }
 
     @discardableResult
     func refreshIfNeeded() async -> Bool { await ensureAccount() }
@@ -357,22 +737,34 @@ actor NovaTrackingProvider {
     @discardableResult
     func setStatus(_ status: String, for item: CatalogItem) async -> Bool {
         guard await ensureAccount() else { return false }
-        writeCachedStatus(contentCacheKey(item.contentID), status)
+        guard let sendingToken = token else { return false }
+        let revision = accountRevision
+        guard let key = contentCacheKey(item.contentID) else { return false }
+        let intent = NovaPendingIntent(kind: .status, key: key, mediaType: mediaType(item.contentID), status: status, rating: nil, season: nil, episode: nil)
+        enqueue(intent)
+        writeCachedStatus(key, status)
         let body: [String: Any] = [
             "ids": ids(item.contentID), "type": mediaType(item.contentID),
             "status": status, "title": item.title, "year": item.year as Any
         ]
-        return await post("v1/status", body: body)
+        return await sendPending(identity: intent.identity, sendingToken: sendingToken, revision: revision,
+                                 firstBody: body, firstIntentRevision: intent.revision)
     }
 
     /// rating 1...10 (0 clears). Optional season/number for per-episode ratings.
     @discardableResult
     func rate(_ rating: Int, contentID: ContentID, season: Int? = nil, number: Int? = nil) async -> Bool {
         guard await ensureAccount() else { return false }
-        if season == nil, number == nil { writeCachedRating(contentCacheKey(contentID), rating) }
+        guard let sendingToken = token else { return false }
+        let revision = accountRevision
+        guard let key = contentCacheKey(contentID), (0...10).contains(rating) else { return false }
+        let intent = NovaPendingIntent(kind: .rating, key: key, mediaType: mediaType(contentID), status: nil, rating: rating, season: season, episode: number)
+        enqueue(intent)
+        if season == nil, number == nil { writeCachedRating(key, rating) }
         var body: [String: Any] = ["ids": ids(contentID), "type": mediaType(contentID), "rating": rating]
         if let season { body["season"] = season }; if let number { body["number"] = number }
-        return await post("v1/rating", body: body)
+        return await sendPending(identity: intent.identity, sendingToken: sendingToken, revision: revision,
+                                 firstBody: body, firstIntentRevision: intent.revision)
     }
 
     // MARK: - Helpers
@@ -393,9 +785,12 @@ actor NovaTrackingProvider {
 
     private func get(_ path: String) async throws -> (Data, HTTPURLResponse) {
         guard let url = base?.appendingPathComponent(path) else { throw TraktError.http(-1) }
+        let requestToken = token
+        let revision = accountRevision
         var req = URLRequest(url: url); req.timeoutInterval = 20
         for (k, v) in authHeaders() { req.setValue(v, forHTTPHeaderField: k) }
         let (data, resp) = try await session.data(for: req)
+        guard token == requestToken, accountRevision == revision else { throw TraktError.notAuthenticated }
         guard let http = resp as? HTTPURLResponse else { throw TraktError.http(-1) }
         return (data, http)
     }
@@ -404,10 +799,13 @@ actor NovaTrackingProvider {
     private func post(_ path: String, body: [String: Any]) async -> Bool {
         guard let url = base?.appendingPathComponent(path),
               let data = try? JSONSerialization.data(withJSONObject: body) else { return false }
+        let requestToken = token
+        let revision = accountRevision
         var req = URLRequest(url: url); req.httpMethod = "POST"; req.httpBody = data; req.timeoutInterval = 20
         for (k, v) in authHeaders() { req.setValue(v, forHTTPHeaderField: k) }
         guard let (_, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse else { return false }
+        guard token == requestToken, accountRevision == revision else { return false }
         return (200...299).contains(http.statusCode)
     }
 }
@@ -420,9 +818,16 @@ struct NovaItemState: Sendable {
     var position: Double?
     var duration: Double?
 }
-private struct NovaPullRow: Codable { let key: String?; let status: String?; let rating: Int? }
+private struct NovaPullRow: Codable {
+    let key: String?; let status: String?; let rating: Int?; let mediaType: String?
+    enum CodingKeys: String, CodingKey { case key, status, rating; case mediaType = "media_type" }
+}
 private struct NovaPullResponse: Codable {
     let now: Double?
+    let snapshot: Double?
+    let complete: Bool?
+    let statusesNext: String?
+    let ratingsNext: String?
     let statuses: [NovaPullRow]?
     let ratings: [NovaPullRow]?
 }
@@ -453,6 +858,12 @@ struct NovaItemResponse: Decodable {
             throw DecodingError.dataCorruptedError(forKey: .watched, in: values, debugDescription: "Expected a Boolean or 0/1")
         }
     }
+}
+
+struct NovaTrackerSyncHealth: Sendable {
+    let lastSuccess: Date?
+    let pending: Int
+    let issue: String?
 }
 
 struct NovaTrackerStats: Codable, Sendable {
@@ -527,36 +938,50 @@ struct NovaTrackerArchiveImportResult: Sendable {
     let failed: Int
 }
 
+enum NovaTrackerRestoreResult: Sendable {
+    case applied
+    case rejected
+    /// The transport ended before an HTTP response. The server operation is
+    /// atomic and retry-safe, but the UI must not assert that nothing happened.
+    case uncertain
+}
+
 private struct NovaTrackerActivityResponse: Codable { let items: [NovaTrackerActivity] }
 private struct NovaTrackerListsResponse: Codable { let items: [NovaTrackerList] }
-private struct NovaTrackerHistoryResponse: Codable { let items: [NovaTrackerHistoryItem] }
+private struct NovaTrackerHistoryResponse: Codable { let items: [NovaTrackerHistoryItem]; let nextCursor: String?; let complete: Bool? }
 private struct NovaTrackerPlaybackResponse: Codable { let items: [NovaTrackerPlaybackItem] }
 
 extension NovaTrackingProvider {
     /// Current status + rating + playback + watched for a title.
     func itemState(_ contentID: ContentID) async -> NovaItemState? {
         guard await ensureAccount(), let base else { return nil }
+        guard let readingToken = token else { return nil }
+        let revision = accountRevision
         var comps = URLComponents(url: base.appendingPathComponent("v1/item"), resolvingAgainstBaseURL: false)
         var q: [URLQueryItem] = []
         if let imdb = contentID.imdb { q.append(.init(name: "imdb", value: imdb)) }
         if let tmdb = contentID.tmdb { q.append(.init(name: "tmdb", value: String(tmdb))) }
+        q.append(.init(name: "type", value: contentID.type == .series ? "show" : "movie"))
         guard !q.isEmpty else { return nil }
         comps?.queryItems = q
         guard let url = comps?.url else { return nil }
         var req = URLRequest(url: url); req.timeoutInterval = 20
-        for (k, v) in authHeaders() { req.setValue(v, forHTTPHeaderField: k) }
+        req.setValue("Bearer \(readingToken)", forHTTPHeaderField: "Authorization")
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let r = try? decoder.decode(NovaItemResponse.self, from: data) else {
+            guard token == readingToken, accountRevision == revision else { return nil }
             // Offline: answer from the local cache so the UI still shows status/rating.
             let key = contentCacheKey(contentID)
             return NovaItemState(status: key.flatMap { cachedStatuses()[$0] },
                                  rating: key.flatMap { cachedRatings()[$0] },
                                  watched: false, position: nil, duration: nil)
         }
+        guard token == readingToken, accountRevision == revision else { return nil }
         // Keep the cache in step with the server on every read.
         let key = contentCacheKey(contentID)
-        writeCachedStatus(key, r.status); writeCachedRating(key, r.rating)
+        if let key, !hasPending(kind: .status, key: key) { writeCachedStatus(key, r.status) }
+        if let key, !hasPending(kind: .rating, key: key) { writeCachedRating(key, r.rating) }
         return NovaItemState(status: r.status, rating: r.rating, watched: r.watched ?? false,
                              position: r.position, duration: r.duration)
     }
@@ -626,6 +1051,8 @@ extension NovaTrackingProvider {
     }
 
     private func listMutation(url: URL, method: String, body: [String: Any]? = nil) async -> Bool {
+        let requestToken = token
+        let revision = accountRevision
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = 20
@@ -636,6 +1063,7 @@ extension NovaTrackingProvider {
         }
         guard let (_, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse else { return false }
+        guard token == requestToken, accountRevision == revision else { return false }
         return (200...299).contains(http.statusCode)
     }
 
@@ -643,6 +1071,28 @@ extension NovaTrackingProvider {
         guard await ensureAccount(), let (data, response) = try? await get("v1/history"),
               (200...299).contains(response.statusCode) else { return [] }
         return (try? decoder.decode(NovaTrackerHistoryResponse.self, from: data).items) ?? []
+    }
+
+    func watchHistoryPage(cursor: String? = nil, limit: Int = 100) async -> (items: [NovaTrackerHistoryItem], nextCursor: String?, complete: Bool)? {
+        guard await ensureAccount(), let base else { return nil }
+        let requestToken = token
+        let revision = accountRevision
+        var components = URLComponents(url: base.appendingPathComponent("v1/history"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "limit", value: String(min(500, max(1, limit))))]
+            + (cursor.map { [URLQueryItem(name: "cursor", value: $0)] } ?? [])
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url); request.timeoutInterval = 20
+        for (key, value) in authHeaders() { request.setValue(value, forHTTPHeaderField: key) }
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let page = try? decoder.decode(NovaTrackerHistoryResponse.self, from: data) else { return nil }
+        guard token == requestToken, accountRevision == revision else { return nil }
+        return (page.items, page.nextCursor, page.complete ?? (page.nextCursor == nil))
+    }
+
+    func deleteHistoryPlay(_ id: String) async -> Bool {
+        guard await ensureAccount(), !id.isEmpty else { return false }
+        return await listMutation("v1/history/\(id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id)", method: "DELETE")
     }
 
     func continueWatching() async -> [NovaTrackerPlaybackItem] {
@@ -718,6 +1168,27 @@ extension NovaTrackingProvider {
         return data
     }
 
+    func restorePortableBackup(_ data: Data) async -> NovaTrackerRestoreResult {
+        guard data.count <= 24 * 1024 * 1024, await ensureAccount(),
+              let url = base?.appendingPathComponent("v1/restore") else { return .rejected }
+        let requestToken = token
+        let revision = accountRevision
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.httpBody = data
+        for (key, value) in authHeaders() { request.setValue(value, forHTTPHeaderField: key) }
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard token == requestToken, accountRevision == revision else { return .uncertain }
+            guard let http = response as? HTTPURLResponse else { return .uncertain }
+            if (200...299).contains(http.statusCode) { return .applied }
+            return [400, 413, 422].contains(http.statusCode) ? .rejected : .uncertain
+        } catch {
+            return .uncertain
+        }
+    }
+
     /// Imports normalized offline archive rows into the same status/rating APIs used
     /// by Nova itself. This makes the operation idempotent and keeps every device in
     /// sync through Nova Tracker rather than retaining a dependency on the exporter.
@@ -781,7 +1252,6 @@ extension NovaTrackingProvider: TrackingProvider {
     func authenticated() async -> Bool { isAuthenticated }
 }
 
-
 // MARK: - New-episode availability notifier
 // For each tracked series, checks the most recently aired episode and — only if the
 // user's own addons actually return a playable stream — posts a local notification
@@ -794,6 +1264,51 @@ final class EpisodeAvailabilityNotifier {
     private let catalog: CatalogService
     private var lastRun = Date.distantPast
     private let sentKey = "novaEpisodeNotify.sent"
+    private let airDateKey = "novaEpisodeNotify.airDateTitles.v1"
+
+    func airDateAlertsEnabled(tmdbID: Int) -> Bool {
+        (UserDefaults.standard.dictionary(forKey: airDateKey) as? [String: String])?[String(tmdbID)] != nil
+    }
+
+    func setAirDateAlerts(for item: CatalogItem, enabled: Bool) async {
+        guard let tmdbID = item.contentID.tmdb, item.isSeries else { return }
+        var selected = UserDefaults.standard.dictionary(forKey: airDateKey) as? [String: String] ?? [:]
+        selected[String(tmdbID)] = enabled ? item.title : nil
+        UserDefaults.standard.set(selected, forKey: airDateKey)
+        #if os(iOS)
+        let identifier = "novaAirDate-\(tmdbID)"
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
+        if enabled { await scheduleAirDate(tmdbID: tmdbID, show: item.title) }
+        #endif
+    }
+
+    #if os(iOS)
+    private func scheduleAirDate(tmdbID: Int, show: String) async {
+        let center = UNUserNotificationCenter.current()
+        let identifier = "novaAirDate-\(tmdbID)"
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        guard await center.notificationSettings().authorizationStatus == .authorized,
+              let next = try? await tmdb.nextEpisodeToAir(tmdbID: tmdbID),
+              let day = next.air_date,
+              let date = Self.airDateFormatter.date(from: day) else { return }
+        var parts = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        parts.hour = 9; parts.minute = 0
+        guard let fireDate = Calendar.current.date(from: parts), fireDate > Date() else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Episode air date"
+        content.body = "\(show) has an episode scheduled today. Air dates can change; stream availability is unknown."
+        content.sound = .default
+        try? await center.add(UNNotificationRequest(identifier: identifier, content: content,
+                                                    trigger: UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)))
+    }
+
+    private static var airDateFormatter: DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }
+    #endif
 
     init(library: LibraryStore, tmdb: TMDBClient, catalog: CatalogService) {
         self.library = library; self.tmdb = tmdb; self.catalog = catalog
@@ -817,6 +1332,13 @@ final class EpisodeAvailabilityNotifier {
         let center = UNUserNotificationCenter.current()
         let granted = await center.notificationSettings().authorizationStatus == .authorized
         guard granted else { return }
+
+        // Refresh pending requests by stable title ID. The same identifier
+        // replaces a changed date and removes requests with no upcoming date.
+        let optedIn = UserDefaults.standard.dictionary(forKey: airDateKey) as? [String: String] ?? [:]
+        for (key, title) in optedIn {
+            if let id = Int(key) { await scheduleAirDate(tmdbID: id, show: title) }
+        }
 
         let ymd = DateFormatter(); ymd.dateFormat = "yyyy-MM-dd"; ymd.locale = Locale(identifier: "en_US_POSIX")
         let today = Calendar.current.startOfDay(for: Date())
