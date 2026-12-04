@@ -290,7 +290,7 @@ struct ContentDetailView: View {
 
     private var titleText: some View {
         Text(item.title)
-            .font(.appFont(titleFontSize, weight: .bold, design: .serif))
+            .font(.appFont(titleFontSize, weight: .bold))
             .lineLimit(2)
             .minimumScaleFactor(0.7)
             .accessibilityAddTraits(.isHeader)
@@ -336,7 +336,7 @@ struct ContentDetailView: View {
 
             Menu {
                 Button { streamTarget = StreamTarget(catalog: item, episode: item.isSeries ? nextUnwatchedEpisode() : nil, forceManual: true) } label: {
-                    Label("Choose Stream", systemImage: "list.bullet")
+                    Label("Choose a Source", systemImage: "list.bullet")
                 }
                 Button { showCollectionPicker = true } label: { Label("Add to Collection", systemImage: "rectangle.stack.badge.plus") }
                 Button {
@@ -436,7 +436,7 @@ struct ContentDetailView: View {
             if item.isSeries, let tmdbID = item.contentID.tmdb {
                 Toggle("Air date alerts for this series", isOn: $airDateAlerts)
                     .font(.appFont(15))
-                    .accessibilityHint("Local alert at 9 AM on the scheduled air date; stream availability is unknown")
+                    .accessibilityHint("Uses the alert time in Tracker reminders; stream availability is unknown")
                     .onAppear { airDateAlerts = env.episodeNotifier.airDateAlertsEnabled(tmdbID: tmdbID) }
                     .onChange(of: airDateAlerts) { _, enabled in
                         Task { await env.episodeNotifier.setAirDateAlerts(for: item, enabled: enabled) }
@@ -823,7 +823,7 @@ struct ContentDetailView: View {
     /// The primary movie button reads "Play" when auto-select is on (it goes straight
     /// to playback), or "Find Streams" when the user picks manually by default.
     private var playButtonTitle: String {
-        env.settings.autoSelectStream ? "Play" : "Find Streams"
+        env.settings.autoSelectStream ? "Play" : "Choose a Source"
     }
 
     // MARK: - Movie

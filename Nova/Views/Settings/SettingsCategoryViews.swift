@@ -145,7 +145,7 @@ struct StreamingSettingsContent: View {
                 .font(.system(size: SettingsMetrics.detail, weight: .bold))
                 .foregroundStyle(Theme.Colors.textTertiary)
                 .frame(width: SettingsMetrics.tile, height: SettingsMetrics.tile)
-                .background(Color(white: 0.17),
+                .background(Theme.Colors.cardElevated,
                             in: RoundedRectangle(cornerRadius: SettingsMetrics.tileRadius, style: .continuous))
             Text(sourceKindLabel(kind))
                 .font(.system(size: SettingsMetrics.title))

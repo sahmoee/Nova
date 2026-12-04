@@ -1265,6 +1265,37 @@ final class EpisodeAvailabilityNotifier {
     private var lastRun = Date.distantPast
     private let sentKey = "novaEpisodeNotify.sent"
     private let airDateKey = "novaEpisodeNotify.airDateTitles.v1"
+    private let airDateMinuteKey = "novaEpisodeNotify.airDateMinute.v1"
+    private let streamAlertsKey = "novaEpisodeNotify.streamAlerts.v1"
+
+    var airDateMinute: Int {
+        guard let minute = UserDefaults.standard.object(forKey: airDateMinuteKey) as? Int,
+              (0..<1_440).contains(minute) else { return 9 * 60 }
+        return minute
+    }
+
+    var streamAlertsEnabled: Bool {
+        UserDefaults.standard.object(forKey: streamAlertsKey) as? Bool ?? true
+    }
+
+    func setStreamAlerts(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: streamAlertsKey)
+    }
+
+    #if os(iOS)
+    func setAirDateMinute(_ minute: Int) async {
+        guard (0..<1_440).contains(minute) else { return }
+        UserDefaults.standard.set(minute, forKey: airDateMinuteKey)
+        await refreshAirDateAlerts()
+    }
+
+    private func refreshAirDateAlerts() async {
+        let optedIn = UserDefaults.standard.dictionary(forKey: airDateKey) as? [String: String] ?? [:]
+        for (key, title) in optedIn {
+            if let id = Int(key) { await scheduleAirDate(tmdbID: id, show: title) }
+        }
+    }
+    #endif
 
     func airDateAlertsEnabled(tmdbID: Int) -> Bool {
         (UserDefaults.standard.dictionary(forKey: airDateKey) as? [String: String])?[String(tmdbID)] != nil
@@ -1286,14 +1317,23 @@ final class EpisodeAvailabilityNotifier {
     private func scheduleAirDate(tmdbID: Int, show: String) async {
         let center = UNUserNotificationCenter.current()
         let identifier = "novaAirDate-\(tmdbID)"
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
-        guard await center.notificationSettings().authorizationStatus == .authorized,
-              let next = try? await tmdb.nextEpisodeToAir(tmdbID: tmdbID),
-              let day = next.air_date,
-              let date = Self.airDateFormatter.date(from: day) else { return }
+        guard (await center.notificationSettings()).authorizationStatus == .authorized else { return }
+        let next: TMDBNextEpisode?
+        do { next = try await tmdb.nextEpisodeToAir(tmdbID: tmdbID) }
+        catch { return } // Keep an already scheduled reminder when the network is unavailable.
+        guard airDateAlertsEnabled(tmdbID: tmdbID) else { return }
+        guard let day = next?.air_date,
+              let date = Self.airDateFormatter.date(from: day) else {
+            center.removePendingNotificationRequests(withIdentifiers: [identifier])
+            return
+        }
         var parts = Calendar.current.dateComponents([.year, .month, .day], from: date)
-        parts.hour = 9; parts.minute = 0
-        guard let fireDate = Calendar.current.date(from: parts), fireDate > Date() else { return }
+        let minute = airDateMinute
+        parts.hour = minute / 60; parts.minute = minute % 60
+        guard let fireDate = Calendar.current.date(from: parts), fireDate > Date() else {
+            center.removePendingNotificationRequests(withIdentifiers: [identifier])
+            return
+        }
         let content = UNMutableNotificationContent()
         content.title = "Episode air date"
         content.body = "\(show) has an episode scheduled today. Air dates can change; stream availability is unknown."
@@ -1335,10 +1375,8 @@ final class EpisodeAvailabilityNotifier {
 
         // Refresh pending requests by stable title ID. The same identifier
         // replaces a changed date and removes requests with no upcoming date.
-        let optedIn = UserDefaults.standard.dictionary(forKey: airDateKey) as? [String: String] ?? [:]
-        for (key, title) in optedIn {
-            if let id = Int(key) { await scheduleAirDate(tmdbID: id, show: title) }
-        }
+        await refreshAirDateAlerts()
+        guard streamAlertsEnabled else { return }
 
         let ymd = DateFormatter(); ymd.dateFormat = "yyyy-MM-dd"; ymd.locale = Locale(identifier: "en_US_POSIX")
         let today = Calendar.current.startOfDay(for: Date())
@@ -1355,7 +1393,7 @@ final class EpisodeAvailabilityNotifier {
             let cid = m.contentID ?? ContentID(imdb: nil, tmdb: tmdbID, trakt: nil, type: .series)
             let streams = await catalog.streams(for: cid, episode: EpisodeRef(season: season, number: number),
                                                 preferredQuality: nil)
-            guard let top = streams.first else { continue }   // only notify when actually streamable
+            guard let top = streams.first, streamAlertsEnabled else { continue }
             postNotification(show: m.displayTitle, season: season, episode: number,
                              source: top.addonName, count: streams.count)
             sent.insert(key)

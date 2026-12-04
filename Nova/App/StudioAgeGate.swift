@@ -54,14 +54,27 @@ struct StudioAgeGate: ViewModifier {
                     .multilineTextAlignment(.center)
                 VStack(spacing: 12) {
                     Button { confirmedAge = n; blocked = false } label: {
-                        Text("I am \(n) or older").frame(maxWidth: .infinity, minHeight: 44)
-                    }.buttonStyle(.borderedProminent)
-                    #if !os(tvOS)
+                        Text("I am \(n) or older")
+                            #if !os(tvOS)
+                            .foregroundStyle(.black)
+                            #endif
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    #if os(tvOS)
+                    .buttonStyle(TVReferenceButtonStyle())
+                    #else
+                    .buttonStyle(.borderedProminent)
+                    .tint(.white)
                     .keyboardShortcut(.defaultAction)
                     #endif
                     Button { blocked = true } label: {
                         Text("I am under \(n)").frame(maxWidth: .infinity, minHeight: 44)
-                    }.buttonStyle(.bordered)
+                    }
+                    #if os(tvOS)
+                    .buttonStyle(TVReferenceButtonStyle())
+                    #else
+                    .buttonStyle(.bordered)
+                    #endif
                 }
                 Text("By continuing you agree to the [Terms](\(StudioAgeGateProfile.termsURL)) and acknowledge the [Privacy Policy](\(StudioAgeGateProfile.privacyURL)).")
                     .font(.footnote).multilineTextAlignment(.center).foregroundStyle(.secondary)
@@ -69,8 +82,14 @@ struct StudioAgeGate: ViewModifier {
             Spacer(minLength: 0)
         }
         .padding(28)
+        #if os(tvOS)
+        .frame(maxWidth: 680)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { Theme.Colors.appBackground.ignoresSafeArea() }
+        #else
         .frame(maxWidth: 520)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
+        #endif
     }
 }

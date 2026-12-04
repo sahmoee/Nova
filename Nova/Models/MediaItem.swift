@@ -14,6 +14,9 @@ struct MediaItem: Identifiable, Codable, Hashable, Sendable {
     var playbackURL: URL
     var posterURL: URL?
     var backdropURL: URL?
+    /// Explicit edits, including artwork intentionally cleared by the viewer.
+    enum EditedField: String, Codable, Hashable, Sendable { case title, poster, backdrop, subtitles }
+    var editedFields: Set<EditedField>?
     var duration: TimeInterval?
     var lastPlayedPosition: TimeInterval
     var addedDate: Date
@@ -134,6 +137,7 @@ struct MediaItem: Identifiable, Codable, Hashable, Sendable {
         playbackURL = try c.decode(URL.self, forKey: .playbackURL)
         posterURL = try c.decodeIfPresent(URL.self, forKey: .posterURL)
         backdropURL = try c.decodeIfPresent(URL.self, forKey: .backdropURL)
+        editedFields = try c.decodeIfPresent(Set<EditedField>.self, forKey: .editedFields)
         duration = MediaReliabilityPolicy.validDuration(try c.decodeIfPresent(TimeInterval.self, forKey: .duration))
         lastPlayedPosition = MediaReliabilityPolicy.validPosition(try c.decodeIfPresent(TimeInterval.self, forKey: .lastPlayedPosition) ?? 0)
         addedDate = try c.decodeIfPresent(Date.self, forKey: .addedDate) ?? Date()

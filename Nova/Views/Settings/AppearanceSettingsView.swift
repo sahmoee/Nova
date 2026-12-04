@@ -3,7 +3,7 @@
 //  Nova
 //
 //  Omni-style layout options: card size, titles, Continue Watching size, hero
-//  behavior, the tvOS sidebar style and a high-contrast focus ring. Values live in
+//  behavior and a high-contrast focus ring. Values live in
 //  `@AppStorage` under `OmniLayoutKey` so every screen reads the same settings.
 //
 
@@ -14,7 +14,6 @@ struct AppearanceSettingsView: View {
     @AppStorage(OmniLayoutKey.alwaysShowTitles) private var alwaysShowTitles = false
     @AppStorage(OmniLayoutKey.smallContinueWatching) private var smallContinueWatching = false
     @AppStorage(OmniLayoutKey.highContrastFocus) private var highContrastFocus = false
-    @AppStorage(OmniLayoutKey.sidebarStyle) private var sidebarStyle = OmniSidebarStyle.rail.rawValue
     @AppStorage(OmniLayoutKey.heroAutoAdvance) private var heroAutoAdvance = true
     @AppStorage(OmniLayoutKey.showHeroLogo) private var showHeroLogo = true
 
@@ -38,16 +37,6 @@ struct AppearanceSettingsView: View {
                 Toggle("Rotate Featured Titles", isOn: $heroAutoAdvance)
                 Toggle("Show Title Logos", isOn: $showHeroLogo)
             }
-
-            #if os(tvOS)
-            Section {
-                Picker("Sidebar", selection: $sidebarStyle) {
-                    ForEach(OmniSidebarStyle.allCases) { Text($0.title).tag($0.rawValue) }
-                }
-            } footer: {
-                Text("Press Back on any main page to open the sidebar.")
-            }
-            #endif
 
             Section {
                 Toggle("High-Contrast Focus", isOn: $highContrastFocus)

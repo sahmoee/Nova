@@ -119,6 +119,36 @@ enum PersonalizedHomeEngine {
             .filter { !library.isDismissedFromHomeUpNext($0) }
     }
 
+    /// A tracker-only row can win the display merge without owning a playable
+    /// URL or a position in seconds. Pick Resume separately from the local
+    /// library so that row cannot displace a real checkpoint.
+    static func marqueeResume(items: [MediaItem],
+                              isDismissed: (MediaItem) -> Bool) -> MediaItem? {
+        items.reduce(nil as MediaItem?) { current, candidate in
+            guard isMarqueePlayable(candidate), candidate.hasResumePoint, !isDismissed(candidate) else {
+                return current
+            }
+            guard let current else { return candidate }
+            let currentDate = current.lastPlayedDate ?? .distantPast
+            let candidateDate = candidate.lastPlayedDate ?? .distantPast
+            if currentDate != candidateDate { return candidateDate > currentDate ? candidate : current }
+            return candidate.contentKey < current.contentKey ? candidate : current
+        }
+    }
+
+    static func marqueeFeatured(items: [MediaItem]) -> MediaItem? {
+        items.lazy.filter { isMarqueePlayable($0) && !$0.hasResumePoint }.max { a, b in
+            if a.addedDate != b.addedDate { return a.addedDate < b.addedDate }
+            return a.contentKey > b.contentKey
+        }
+    }
+
+    private static func isMarqueePlayable(_ item: MediaItem) -> Bool {
+        guard !item.isHidden, item.sourceType != .liveTV,
+              let scheme = item.playbackURL.scheme?.lowercased() else { return false }
+        return ["file", "http", "https", "smb", "rtsp", "rtmp"].contains(scheme)
+    }
+
     /// Produces a Home feed where a title appears only once across all rails. A
     /// small library should become a short, useful feed instead of repeating the
     /// same artwork under several slightly different headings.
@@ -248,6 +278,123 @@ enum PersonalizedHomeEngine {
 
     private static func displayIdentity(_ item: MediaItem) -> String {
         LibraryMutationPolicy.visibleIdentity(item)
+    }
+}
+
+/// Continue Watching presents one title, not one row per checkpoint. An
+/// IMDb-only record can join a TMDB-only record through a record carrying both
+/// exact identifiers. A shared title string alone is never a match.
+enum ContinueWatchingPolicy {
+    static func titleGroups(contentIDs: [ContentID?], fallbackKeys: [String] = []) -> [[Int]] {
+        var parents = Array(contentIDs.indices)
+        var owners: [String: Int] = [:]
+
+        func root(_ index: Int) -> Int {
+            var i = index
+            while parents[i] != i {
+                parents[i] = parents[parents[i]]
+                i = parents[i]
+            }
+            return i
+        }
+
+        for (index, id) in contentIDs.enumerated() {
+            var keys: [String] = []
+            if let id {
+                let prefix = id.type.rawValue + ":"
+                if let imdb = id.imdb?.lowercased(), imdb.hasPrefix("tt"),
+                   imdb.count > 2, imdb.dropFirst(2).utf8.allSatisfy({ (48...57).contains($0) }) {
+                    keys.append(prefix + "imdb:" + imdb)
+                }
+                if let tmdb = id.tmdb, tmdb > 0 { keys.append(prefix + "tmdb:" + String(tmdb)) }
+                if let trakt = id.trakt, trakt > 0 { keys.append(prefix + "trakt:" + String(trakt)) }
+                if keys.isEmpty, let addonID = id.addonItemID, !addonID.isEmpty {
+                    keys.append(prefix + "addon:" + addonID)
+                }
+            }
+            if keys.isEmpty, fallbackKeys.indices.contains(index), !fallbackKeys[index].isEmpty {
+                keys.append("local:" + fallbackKeys[index])
+            }
+            for key in keys {
+                if let owner = owners[key] {
+                    let first = root(owner)
+                    let second = root(index)
+                    if first != second { parents[max(first, second)] = min(first, second) }
+                } else { owners[key] = index }
+            }
+        }
+
+        var groups: [Int: [Int]] = [:]
+        for index in contentIDs.indices { groups[root(index), default: []].append(index) }
+        return groups.keys.sorted().compactMap { groups[$0] }
+    }
+
+    /// A Tracker echo of this device's exact checkpoint must not replace the
+    /// playable local row or its genuine frame with a synthetic percent-only row.
+    static func equivalentCheckpoint(_ local: MediaItem, _ tracker: MediaItem) -> Bool {
+        guard local.hasResumePoint, let duration = local.duration, duration > 0,
+              let a = local.lastPlayedDate, let b = tracker.lastPlayedDate,
+              abs(a.timeIntervalSince(b)) <= 30 else { return false }
+        // Tracker uses percentage, often rounded to one decimal place.
+        return abs(local.lastPlayedPosition - tracker.lastPlayedPosition * duration / 100)
+            <= max(0.75, duration * 0.0005)
+    }
+
+    /// Determine episode priority using the latest activity before allowing the
+    /// viewer's saved Library/Tracker position choice to resolve that same episode.
+    static func preferredResumeRows(_ items: [MediaItem], aliases: [MediaItem] = [],
+                                    authority: (String) -> String?) -> [MediaItem] {
+        let all = items + aliases
+        let groups = titleGroups(contentIDs: all.map { item in
+            item.contentID.map { value in
+                var id = value
+                if item.isSeries { id.type = .series }
+                return id
+            }
+        }, fallbackKeys: all.map(LibraryMutationPolicy.visibleIdentity))
+        func newer(_ a: MediaItem, _ b: MediaItem) -> Bool {
+            let ad = a.lastPlayedDate ?? .distantPast
+            let bd = b.lastPlayedDate ?? .distantPast
+            if ad != bd { return ad > bd }
+            let ar = a.playbackURL.scheme == "nova-tracker"
+            let br = b.playbackURL.scheme == "nova-tracker"
+            if ar != br { return !ar }
+            if a.contentKey != b.contentKey { return a.contentKey < b.contentKey }
+            return a.id.uuidString < b.id.uuidString
+        }
+
+        var ranked: [(item: MediaItem, newest: MediaItem)] = []
+        for group in groups {
+            let resumeIndices = group.filter { $0 < items.count }
+            let candidates = resumeIndices.map { items[$0] }
+            let sorted = candidates.sorted(by: newer)
+            guard let newest = sorted.first else { continue }
+            var selected = newest
+            if let local = sorted.first(where: { $0.playbackURL.scheme != "nova-tracker"
+                                  && $0.hasResumePoint && $0.episode == newest.episode }),
+               let tracker = sorted.first(where: { $0.playbackURL.scheme == "nova-tracker"
+                                     && $0.episode == newest.episode }) {
+                let positionChoice = authority(tracker.contentKey) ?? authority(local.contentKey)
+                if positionChoice == "tracker" { selected = tracker }
+                else if positionChoice == "library" || equivalentCheckpoint(local, tracker) { selected = local }
+            }
+
+            if selected.posterURL == nil || selected.backdropURL == nil {
+                // Borrow normal catalog art, not another episode's screenshot.
+                // Captured resume stills remain keyed to the selected checkpoint.
+                let mayFillPoster = selected.posterURL == nil && selected.editedFields?.contains(.poster) != true
+                let mayFillBackdrop = selected.backdropURL == nil && selected.editedFields?.contains(.backdrop) != true
+                for index in group {
+                    let donor = all[index]
+                    guard donor.episode == nil || donor.sourceType == .addon || donor.sourceType == .trakt else { continue }
+                    if mayFillPoster && selected.posterURL == nil { selected.posterURL = donor.posterURL }
+                    if mayFillBackdrop && selected.backdropURL == nil { selected.backdropURL = donor.backdropURL }
+                }
+            }
+            ranked.append((item: selected, newest: newest))
+        }
+        ranked.sort { newer($0.newest, $1.newest) }
+        return ranked.map { $0.item }
     }
 }
 

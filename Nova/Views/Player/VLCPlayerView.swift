@@ -103,8 +103,11 @@ struct VLCPlayerView: View {
 
             switch model.state {
             case .loading:
-                PlayerArtworkBackdrop(item: item)
-                LoadingView(message: "Preparing \(item.displayTitle)…", systemImage: "play.fill")
+                PlayerOpeningState(item: item, hasSourcePicker: onStreamExpired != nil) {
+                    model.stopAndSave()
+                    onStreamExpired?()
+                    dismiss()
+                }
             case .ready:
                 #if !os(macOS)
                 videoSurface
@@ -469,7 +472,7 @@ struct VLCPlayerView: View {
                     }
                     .frame(maxWidth: 440)
                     if onStreamExpired != nil {
-                        FocusableButton(title: "Try Next Stream", systemImage: "forward.fill",
+                        FocusableButton(title: "Choose Another Source", systemImage: "list.bullet",
                                         prominent: reason.suggestsDifferentStream) {
                             model.stopAndSave()
                             onStreamExpired?()
@@ -867,6 +870,11 @@ struct VLCPlayerView: View {
                 }
 
                 Section("Subtitles") {
+                    Button("Find Preferred Subtitles", systemImage: "sparkles") {
+                        Task { await model.findPreferredExternalSubtitles() }
+                    }
+                    .disabled(model.isLoadingExternalSubtitles || model.isDownloadingSubtitle)
+
                     Button {
                         Task { await model.refreshExternalSubtitles() }
                     } label: {
@@ -1274,6 +1282,57 @@ struct PlayerArtworkBackdrop: View {
         }
         .ignoresSafeArea()
         .accessibilityHidden(true)
+    }
+}
+
+/// Opening is distinct from a mid-playback buffer. Keep one visible activity
+/// indicator and a way out, with no raw stream URL or engine name on the screen.
+struct PlayerOpeningState: View {
+    let item: MediaItem
+    var isReconnecting = false
+    let hasSourcePicker: Bool
+    let onLeave: () -> Void
+
+    private var status: String { isReconnecting ? "Reconnecting…" : "Opening source…" }
+
+    var body: some View {
+        ZStack {
+            PlayerArtworkBackdrop(item: item)
+            VStack(alignment: .center, spacing: Theme.Spacing.md) {
+                ProgressView()
+                    .tint(.white)
+                    .controlSize(.large)
+                    .accessibilityHidden(true)
+                VStack(spacing: Theme.Spacing.xs) {
+                    Text(status)
+                        .font(.appFont(15, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.76))
+                    Text(item.displayTitle)
+                        .font(.appFont(25, weight: .bold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .accessibilityAddTraits(.isHeader)
+                    if let episode = item.episode {
+                        Text(episode.label)
+                            .font(.appFont(15))
+                            .foregroundStyle(.white.opacity(0.74))
+                    }
+                }
+                .accessibilityElement(children: .combine)
+
+                FocusableButton(title: hasSourcePicker ? "Choose Another Source" : "Cancel",
+                                systemImage: hasSourcePicker ? "list.bullet" : "xmark",
+                                action: onLeave)
+                    .frame(maxWidth: 300)
+            }
+            .padding(Theme.Spacing.lg)
+            .frame(maxWidth: 430)
+            .background(.black.opacity(0.67), in: RoundedRectangle(cornerRadius: Theme.Radius.largeCard))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.largeCard)
+                .strokeBorder(.white.opacity(0.13), lineWidth: 1))
+            .padding(.horizontal, Theme.Spacing.edge)
+        }
     }
 }
 

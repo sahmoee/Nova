@@ -9,7 +9,7 @@
 //  Supported forms:
 //    nova://home                     -> Home tab
 //    nova://discover                 -> Discover tab
-//    nova://ai                       -> Search (where AI search lives)
+//    nova://ai                       -> AI tab
 //    nova://new                      -> New & Hot tab
 //    nova://library                  -> Library tab
 //    nova://settings                 -> Settings tab
@@ -53,9 +53,10 @@ enum DeepLink: Equatable {
         switch head {
         case "home":     return .tab(.home)
         case "discover": return .tab(.discover)
-        case "ai":       return .tab(.discover)
+        case "ai":       return .tab(.ai)
         case "new", "new-and-hot": return .tab(.discover)
         case "library":  return .tab(.library)
+        case "tracker":  return .tab(.tracker)
         case "movies":   return .tab(.movies)
         case "shows":    return .tab(.series)
         case "continue": return .continueWatching

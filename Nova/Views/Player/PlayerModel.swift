@@ -75,6 +75,11 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     private var stallTask: Task<Void, Never>?
     private var seekInFlight = false
     private var pendingSeek: TimeInterval?
+    private var resumeStillOutput: AVPlayerItemVideoOutput?
+    private var resumeStillSetup: Task<Void, Never>?
+    private var resumeStillProfile: UUID?
+    private var resumeStillTransform = CGAffineTransform.identity
+    private var lastResumeFrame: (time: TimeInterval, frame: ResumeStillFrame)?
 
     private struct SubtitleCue: Sendable {
         let start: TimeInterval
@@ -138,6 +143,7 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
         // moment a frame is decodable instead of waiting to fill a network buffer.
         player.automaticallyWaitsToMinimizeStalling = !buffering.isLocal
         player.replaceCurrentItem(with: playerItem)
+        prepareResumeStill(for: playerItem, asset: asset)
 
         statusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] pItem, _ in
             guard let self else { return }
@@ -236,8 +242,12 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
             let t = time.seconds
             guard t.isFinite else { return }
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.isStopped else { return }
                 self.currentTime = t
+                // Keep only the latest decoded frame in memory. Rendering can
+                // already be paused at a checkpoint, so stop may have no fresh
+                // frame of its own to copy. No encoding or disk work happens here.
+                if self.player.rate != 0 { self.sampleResumeStill(at: t) }
                 self.updateActiveSkip(at: t)
                 self.updateExternalSubtitle(at: t)
                 let frac = self.duration > 0 ? t / self.duration : 0
@@ -249,7 +259,7 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
         // Track buffering vs playing for a mid-stream stall indicator.
         timeControlObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.isStopped else { return }
                 let status = player.timeControlStatus
                 self.isBuffering = (status == .waitingToPlayAtSpecifiedRate)
                 if self.isBuffering { self.armStallWatchdog() } else { self.stallTask?.cancel(); self.stallTask = nil }
@@ -376,7 +386,7 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     /// Persists an immediate playback checkpoint. Safe to call from pause, scene
     /// transitions, minimize, stop, and the periodic save loop.
     func checkpointProgress(periodic: Bool = false) {
-        guard state == .ready, item.sourceType != .liveTV else { return }
+        guard !isStopped, state == .ready, item.sourceType != .liveTV else { return }
         let liveCurrent = player.currentTime().seconds
         let current = liveCurrent.isFinite ? liveCurrent : currentTime
         let itemDuration = player.currentItem?.duration.seconds
@@ -384,10 +394,63 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
             ? itemDuration : (duration > 0 ? duration : item.duration)
         guard current.isFinite, current > 0 else { return }
         currentTime = current
-        progressStore?.save(position: current, duration: validDuration, for: item, periodic: periodic)
+        progressStore?.save(position: current, duration: validDuration, for: item, periodic: periodic) { [weak self] saved in
+            self?.captureResumeStill(for: saved)
+        }
         if let validDuration, validDuration > 0 {
             NowPlayingStore.shared.update(progress: current / validDuration,
                                           isPlaying: player.timeControlStatus == .playing)
+        }
+    }
+
+    private func prepareResumeStill(for playerItem: AVPlayerItem, asset: AVURLAsset) {
+        resumeStillSetup?.cancel()
+        lastResumeFrame = nil
+        resumeStillOutput = nil
+        resumeStillTransform = .identity
+        guard item.sourceType != .liveTV else { return }
+        let profile = ViewingProfileStore.shared.activeProfileID
+        if resumeStillProfile == nil { resumeStillProfile = profile }
+        guard resumeStillProfile == profile else { return }
+        resumeStillSetup = Task { [weak self] in
+            // No parallel download or seek: use only frames already decoded by
+            // this player. Unavailable and protected media keep normal artwork.
+            guard (try? await asset.load(.hasProtectedContent)) == false,
+                  let track = try? await asset.loadTracks(withMediaType: .video).first,
+                  let transform = try? await track.load(.preferredTransform),
+                  let self, !Task.isCancelled, self.player.currentItem === playerItem else { return }
+            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            playerItem.add(output)
+            self.resumeStillTransform = transform
+            self.resumeStillOutput = output
+        }
+    }
+
+    private func sampleResumeStill(at position: TimeInterval) {
+        guard let output = resumeStillOutput, !seekInFlight, pendingSeek == nil,
+              resumeStillProfile == ViewingProfileStore.shared.activeProfileID,
+              position.isFinite, position >= 0 else { return }
+        let requested = CMTime(seconds: position, preferredTimescale: 1_000)
+        var displayed = CMTime.invalid
+        if output.hasNewPixelBuffer(forItemTime: requested),
+           let pixels = output.copyPixelBuffer(forItemTime: requested, itemTimeForDisplay: &displayed),
+           displayed.seconds.isFinite, abs(position - displayed.seconds) <= 0.75 {
+            lastResumeFrame = (displayed.seconds, ResumeStillFrame(pixels: pixels, transform: resumeStillTransform))
+        }
+    }
+
+    private func captureResumeStill(for saved: MediaItem) {
+        guard !seekInFlight, pendingSeek == nil,
+              let profile = resumeStillProfile, profile == ViewingProfileStore.shared.activeProfileID,
+              let key = ResumeStillKey(item: saved, profileID: profile) else { return }
+        sampleResumeStill(at: key.position)
+        // Never show a preview from a distant scene or an earlier seek.
+        guard let lastResumeFrame, key.matches(frameTime: lastResumeFrame.time) else { return }
+        Task {
+            guard await ResumeStillCache.shared.store(lastResumeFrame.frame, for: key) else { return }
+            NotificationCenter.default.post(name: ResumeStillCache.changed, object: key)
         }
     }
 
@@ -482,6 +545,14 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
         }
     }
 
+    func findPreferredSubtitles() async {
+        guard !isLoadingSubtitles else { return }
+        let previousSelection = selectedSubtitleID
+        await refreshSubtitlesFromProviders()
+        guard !Task.isCancelled, selectedSubtitleID == previousSelection else { return }
+        await autoEnablePreferredSubtitle()
+    }
+
     private func mergeSubtitleTracks(_ tracks: [SubtitleTrack]) {
         var seen = Set<String>()
         let merged = subtitleTracks + tracks
@@ -519,7 +590,9 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
         subtitleStatusMessage = "Downloading \(track.languageDisplay) subtitles…"
         Task { [weak self] in
             guard let self else { return }
-            guard let local = await self.ensureLocalSubtitle(track) else {
+            let local = await self.ensureLocalSubtitle(track)
+            guard self.selectedSubtitleID == track.id else { return }
+            guard let local else {
                 self.subtitleStatusMessage = "The selected subtitle could not be downloaded."
                 return
             }
@@ -713,13 +786,16 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     }
 
     func stopAndSave() {
+        // Explicit close may be followed by the view’s disappear/minimize hook.
+        // One final save keeps the exact stop point and its still on the same revision.
+        guard !isStopped else { return }
+        checkpointProgress()
         isStopped = true
         recoveryTask?.cancel(); recoveryTask = nil
         stallTask?.cancel(); stallTask = nil
         isReconnecting = false
         PlaybackCoordinator.shared.resign(self)
         saveTask?.cancel(); saveTask = nil
-        checkpointProgress()
         scrobble(.stop)
         player.pause()
         NowPlayingStore.shared.clear()
@@ -730,13 +806,16 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     /// pause the pipeline, but keep the Now Playing / Resume bar alive (minimize) so
     /// they can jump back in. Tapping the bar reopens the player and resumes.
     func minimizeAndSave() {
+        // Explicit close may be followed by the view’s disappear/minimize hook.
+        // One final save keeps the exact stop point and its still on the same revision.
+        guard !isStopped else { return }
+        checkpointProgress()
         isStopped = true
         recoveryTask?.cancel(); recoveryTask = nil
         stallTask?.cancel(); stallTask = nil
         isReconnecting = false
         PlaybackCoordinator.shared.resign(self)
         saveTask?.cancel(); saveTask = nil
-        checkpointProgress()
         scrobble(.pause)
         player.pause()
         NowPlayingStore.shared.minimize()
@@ -744,6 +823,10 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     }
 
     private func teardownObservers() {
+        resumeStillSetup?.cancel(); resumeStillSetup = nil
+        if let resumeStillOutput { player.currentItem?.remove(resumeStillOutput) }
+        resumeStillOutput = nil
+        lastResumeFrame = nil
         statusObservation?.invalidate(); statusObservation = nil
         timeControlObserver?.invalidate(); timeControlObserver = nil
         if let timeObserver { player.removeTimeObserver(timeObserver) }

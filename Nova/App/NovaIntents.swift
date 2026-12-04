@@ -75,10 +75,10 @@ struct OpenDiscoverIntent: AppIntent {
     }
 }
 
-/// Opens Search, where natural-language discovery is integrated as Smart Search.
+/// Opens Nova's AI workspace.
 struct OpenAIIntent: AppIntent {
-    static let title: LocalizedStringResource = "Open Smart Search"
-    static let description = IntentDescription("Open Nova Search to describe what you want to watch.")
+    static let title: LocalizedStringResource = "Open Nova AI"
+    static let description = IntentDescription("Open Nova AI to discover titles and manage your library.")
     static let openAppWhenRun = true
 
     @MainActor

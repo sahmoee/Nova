@@ -22,6 +22,7 @@ struct HomeView: View {
     @StateObject private var profiles = ViewingProfileStore.shared
 
     @State private var selectedItem: MediaItem?
+    @State private var autoResumeSelection = false
     @State private var showProfiles = false
     @State private var heroItems: [CatalogItem] = []
     @State private var previewItem: CatalogItem?
@@ -29,6 +30,7 @@ struct HomeView: View {
     @State private var backdropURL: URL?
     @State private var shelfRefreshToken = UUID()
     @State private var trackerPlayback: [NovaTrackerPlaybackItem] = []
+    @State private var trackerArtwork: [ContentID: CatalogItem] = [:]
     @Environment(\.scenePhase) private var scenePhase
     @Namespace private var homeScope
 
@@ -40,6 +42,7 @@ struct HomeView: View {
         case smartCollections
         case watchStats
         case streams(CatalogItem)
+        case localDetails(MediaItem)
     }
 
     var body: some View {
@@ -60,7 +63,7 @@ struct HomeView: View {
             .toolbar(.hidden, for: .navigationBar)
             #endif
             .novaFullScreenCover(item: $selectedItem) { item in
-                NavigationStack { PlayerView(item: item) }
+                NavigationStack { PlayerView(item: item, autoResume: autoResumeSelection) }
             }
             .navigationDestination(for: CatalogItem.self) { item in
                 ContentDetailView(item: item)
@@ -80,6 +83,21 @@ struct HomeView: View {
 
     private var homeContent: some View {
         GeometryReader { geometry in
+            let topSafeInset = geometry.safeAreaInsets.top
+            #if os(tvOS)
+            // tvOS reserves symmetric overscan margins. Extend the art, not
+            // the controls, into those margins.
+            let heroSideInset = min(geometry.safeAreaInsets.leading, geometry.safeAreaInsets.trailing)
+            #else
+            let heroSideInset: CGFloat = 0
+            #endif
+            let upNext = mergedContinueWatching
+            let resumeItem = PersonalizedHomeEngine.marqueeResume(
+                items: library.items, isDismissed: library.isDismissedFromHomeUpNext
+            )
+            let hasCatalogFeature = !shelfStore.topRowShelves.isEmpty && !heroItems.isEmpty
+            let libraryFeature = resumeItem == nil && !hasCatalogFeature
+                ? PersonalizedHomeEngine.marqueeFeatured(items: library.items) : nil
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: OmniStyle.rowSpacing) {
@@ -87,7 +105,14 @@ struct HomeView: View {
                             items: heroItems,
                             previewItem: previewItem,
                             collapsed: heroCollapsed,
-                            height: heroHeight(in: geometry.size.height),
+                            height: heroHeight(in: geometry.size.height) + topSafeInset,
+                            localItem: resumeItem ?? libraryFeature,
+                            safeHorizontalInset: heroSideInset,
+                            isResuming: resumeItem != nil,
+                            onLocalPlay: { item in
+                                if resumeItem != nil { resume(item) } else { play(item) }
+                            },
+                            onLocalOpen: { path.append(HomeRoute.localDetails($0)) },
                             isActive: nav.selection == .home && path.isEmpty && selectedItem == nil
                                 && scenePhase == .active,
                             onPlay: playFeatured,
@@ -95,18 +120,31 @@ struct HomeView: View {
                             onFocusChange: { focused in
                                 if focused { setCollapsed(false, proxy: proxy) }
                             },
-                            onShownChange: { backdropURL = $0?.backdropURL ?? $0?.posterURL }
+                            onArtworkChange: { backdropURL = $0 }
                         )
-                        .frame(width: geometry.size.width)
+                        .frame(width: geometry.size.width + 2 * heroSideInset)
+                        .padding(.horizontal, -heroSideInset)
                         .id("hero")
-                        .overlay(alignment: .top) { topBar }
+                        .overlay(alignment: .top) { topBar(safeInset: topSafeInset) }
+
+                        continueWatchingRow(upNext, proxy: proxy)
+
+                        Button { nav.openAI(.buildCollection) } label: {
+                            HStack(spacing: 12) {
+                                Label("Build a Collection", systemImage: "square.stack")
+                                Spacer(minLength: 12)
+                                Image(systemName: "chevron.right")
+                                    .accessibilityHidden(true)
+                            }
+                            .font(.headline)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(OmniHeroButtonStyle(prominent: false))
+                        .padding(.horizontal, OmniStyle.edge)
 
                         #if os(iOS)
                         if !env.tmdb.hasKey { setupBanner }
-                        #endif
-
-                        #if os(macOS)
-                        continueWatchingRow(proxy)
                         #endif
 
                         if profiles.preferences.showQuickAccess {
@@ -130,10 +168,6 @@ struct HomeView: View {
                             .buttonStyle(NovaChipButtonStyle())
                             .padding(.horizontal, OmniStyle.edge)
                         }
-
-                        #if !os(macOS)
-                        continueWatchingRow(proxy)
-                        #endif
 
                         if profiles.preferences.showWatchHistory,
                            let rail = homeRail(.recentlyWatched) {
@@ -161,6 +195,9 @@ struct HomeView: View {
                     .padding(.bottom, 80)
                 }
                 .scrollClipDisabled()
+                #if os(iOS) || os(tvOS)
+                .ignoresSafeArea(.container, edges: .top)
+                #endif
                 #if os(iOS)
                 .refreshable { await refreshShelves() }
                 #endif
@@ -169,40 +206,90 @@ struct HomeView: View {
         #if !os(tvOS)
         .background { blurredBackdrop }
         #endif
-        .ignoresSafeArea(edges: .top)
         .onAppear {
             if heroItems.isEmpty { heroItems = historyHeroFallback }
         }
-        .task { trackerPlayback = await env.novaTracker.continueWatching() }
+        .task { await loadTrackerRail() }
+    }
+
+    private func loadTrackerRail() async {
+        let records = await env.novaTracker.continueWatching()
+        guard !Task.isCancelled else { return }
+        trackerPlayback = records
+        guard env.tmdb.hasKey else { return }
+        // These records carry a percentage and title identity, not a video
+        // frame. Request only a small, deduplicated batch of normal title art.
+        let knownArtwork = Set(library.items.filter { $0.posterURL != nil || $0.backdropURL != nil }
+            .compactMap(\.contentID))
+        var requested = Set<ContentID>()
+        var missing: [CatalogItem] = []
+        for remote in records.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+            guard missing.count < 8, let tmdb = remote.tmdb, tmdb > 0 else {
+                if missing.count >= 8 { break }
+                continue
+            }
+            let type: ContentType = remote.mediaType == "show" ? .series : .movie
+            let id = ContentID(imdb: remote.imdb, tmdb: tmdb, type: type)
+            guard trackerArtwork[id] == nil, !knownArtwork.contains(id),
+                  requested.insert(id).inserted else { continue }
+            missing.append(CatalogItem(contentID: id, title: remote.title ?? "Tracked title"))
+        }
+        guard !missing.isEmpty else { return }
+        let results = await env.tmdb.enrichArtwork(missing)
+        guard !Task.isCancelled else { return }
+        let currentIDs = Set(records.map {
+            ContentID(imdb: $0.imdb, tmdb: $0.tmdb, type: $0.mediaType == "show" ? .series : .movie)
+        })
+        trackerArtwork = trackerArtwork.filter { currentIDs.contains($0.key) }
+        for art in results { trackerArtwork[art.contentID] = art }
     }
 
     private var mergedContinueWatching: [MediaItem] {
-        var entries: [String: MediaItem] = [:]
-        for local in PersonalizedHomeEngine.upNext(library: library) {
-            entries[local.contentKey] = local
-        }
+        // Use uncollapsed library checkpoints so an exact alias can connect
+        // the correct episode to Tracker regardless of the library's display key.
+        var localIDs = Set<UUID>()
+        let local = (library.items.filter(\.hasResumePoint) + library.queuedEntries)
+            .filter { !$0.isHidden && localIDs.insert($0.id).inserted }
+        let titleArt = library.items.filter { !$0.isHidden && ($0.posterURL != nil || $0.backdropURL != nil) }
+        var remoteItems: [MediaItem] = []
         for remote in trackerPlayback {
-            let type: ContentType = remote.mediaType == "show" ? .series : .movie
-            let cid = ContentID(imdb: remote.imdb, tmdb: remote.tmdb, type: type)
-            guard !cid.stableKey.hasPrefix("unknown:") else { continue }
-            let episode = remote.season >= 0 ? EpisodeRef(season: remote.season, number: remote.episode) : nil
+            guard remote.updatedAt.isFinite, remote.updatedAt > 0,
+                  remote.position.isFinite, remote.position > 0, remote.position < 100 else { continue }
+            let isShow = remote.mediaType == "show" || (remote.mediaType == nil && remote.season >= 0 && remote.episode > 0)
+            let type: ContentType = isShow ? .series : .movie
+            let imdb = remote.imdb.flatMap { value in
+                let id = value.lowercased()
+                return id.hasPrefix("tt") && id.count > 2 && id.dropFirst(2).utf8.allSatisfy { (48...57).contains($0) } ? id : nil
+            }
+            let tmdb = remote.tmdb.flatMap { $0 > 0 ? $0 : nil }
+            guard imdb != nil || tmdb != nil else { continue }
+            if isShow && (remote.season < 0 || remote.episode < 1) { continue }
+            let cid = ContentID(imdb: imdb, tmdb: tmdb, type: type)
+            let episode = isShow ? EpisodeRef(season: remote.season, number: remote.episode) : nil
             let key = cid.stableKey + (episode.map { "|s\($0.season)e\($0.number)" } ?? "")
             let date = Date(timeIntervalSince1970: remote.updatedAt / 1000)
-            let authority = UserDefaults.standard.string(forKey: "nova.continueAuthority.\(key)")
-            if let local = entries[key],
-               authority == "library" || (authority != "tracker" && (local.lastPlayedDate ?? .distantPast) >= date) { continue }
-            let synced = MediaItem(id: trackerCardID(key), title: remote.title ?? "Tracked title", sourceType: .addon,
-                                     playbackURL: URL(string: "nova-tracker://progress")!,
-                                     duration: 100, lastPlayedPosition: remote.position,
-                                     lastPlayedDate: date, contentID: cid, episode: episode,
-                                     seriesTitle: type == .series ? remote.title : nil)
-            if !library.isDismissedFromHomeUpNext(synced) { entries[key] = synced }
+            let localArtwork = titleArt.first {
+                guard let id = $0.contentID, id.type == type else { return false }
+                return (imdb != nil && id.imdb?.lowercased() == imdb) || (tmdb != nil && id.tmdb == tmdb)
+            }
+            let fallbackArt = trackerArtwork[cid]
+            let synced = MediaItem(id: trackerCardID(key), title: remote.title ?? localArtwork?.title ?? "Tracked title",
+                                   sourceType: .addon, playbackURL: URL(string: "nova-tracker://progress")!,
+                                   posterURL: localArtwork?.posterURL ?? fallbackArt?.posterURL,
+                                   backdropURL: localArtwork?.backdropURL ?? fallbackArt?.backdropURL,
+                                   duration: 100, lastPlayedPosition: remote.position,
+                                   lastPlayedDate: date, contentID: cid, episode: episode,
+                                   seriesTitle: isShow ? (remote.title ?? localArtwork?.seriesTitle) : nil)
+            remoteItems.append(synced)
         }
-        return entries.values.sorted {
-            if $0.lastPlayedDate != $1.lastPlayedDate { return ($0.lastPlayedDate ?? .distantPast) > ($1.lastPlayedDate ?? .distantPast) }
-            return $0.contentKey < $1.contentKey
+        return ContinueWatchingPolicy.preferredResumeRows(
+            local + remoteItems, aliases: library.items.filter { !$0.isHidden }
+        ) { key in
+            UserDefaults.standard.string(forKey: "nova.continueAuthority.\(key)")
         }
+        .filter { !library.isDismissedFromHomeUpNext($0) }
     }
+
 
     private func homeRail(_ kind: SmartHomeRailKind) -> SmartHomeRail? {
         PersonalizedHomeEngine.rails(library: library, profile: profiles.activeProfile)
@@ -234,10 +321,16 @@ struct HomeView: View {
         return UUID(uuidString: value) ?? UUID()
     }
 
-    private func continueWatchingRow(_ proxy: ScrollViewProxy) -> some View {
+    private func continueWatchingRow(_ items: [MediaItem], proxy: ScrollViewProxy) -> some View {
         OmniContinueWatchingRow(
-            items: mergedContinueWatching,
-            onPlay: play,
+            items: items,
+            onPlay: { item in
+                if item.playbackURL.scheme != "nova-tracker" && item.hasResumePoint {
+                    resume(item)
+                } else {
+                    play(item)
+                }
+            },
             onRestart: restart,
             onRemove: removeFromUpNext,
             onFocusCard: { previewItem = nil; setCollapsed(true, proxy: proxy) }
@@ -283,26 +376,29 @@ struct HomeView: View {
     // MARK: - Chrome
 
     @ViewBuilder
-    private var topBar: some View {
+    private func topBar(safeInset: CGFloat) -> some View {
         #if os(iOS)
-        CenteredScreenToolbar {
-            Color.clear.frame(width: 0, height: 0)
+        HStack {
             Text("Nova")
-                .font(.appFont(Theme.isPad ? 30 : 26, weight: .semibold, design: .serif))
+                .font(.appFont(Theme.isPad ? 30 : 26, weight: .bold))
                 .foregroundStyle(.white)
                 .accessibilityLabel("Nova Home")
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
+            Spacer(minLength: 12)
             Button { showProfiles = true } label: {
                 Image(systemName: "person.crop.circle")
                     .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(width: 44, height: 44)
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("Switch Profile")
         }
-        .padding(.horizontal, OmniStyle.edge)
-        .padding(.top, 54)
+        .frame(minHeight: NovaNavigationChrome.launcherSize)
+        .padding(.leading, NovaNavigationChrome.sideInset + NovaNavigationChrome.launcherSize + 12)
+        .padding(.trailing, OmniStyle.edge)
+        .padding(.top, safeInset + NovaNavigationChrome.topInset)
         #else
         EmptyView()
         #endif
@@ -385,6 +481,8 @@ struct HomeView: View {
             WatchStatsView()
         case .streams(let item):
             StreamPickerView(catalog: item, episode: nil)
+        case .localDetails(let item):
+            MediaDetailView(item: item, onPlay: { play(item) })
         }
     }
 
@@ -397,6 +495,7 @@ struct HomeView: View {
     }
 
     private func play(_ item: MediaItem) {
+        autoResumeSelection = false
         Haptics.impact(.medium)
         if item.playbackURL.scheme == "nova-tracker" {
             path.append(item.asCatalogItem())
@@ -405,7 +504,14 @@ struct HomeView: View {
         selectedItem = item
     }
 
+    private func resume(_ item: MediaItem) {
+        Haptics.impact(.medium)
+        autoResumeSelection = true
+        selectedItem = item
+    }
+
     private func restart(_ item: MediaItem) {
+        autoResumeSelection = false
         if item.playbackURL.scheme == "nova-tracker" { path.append(item.asCatalogItem()); return }
         library.clearProgress(for: item.id)
         var fresh = item
@@ -428,7 +534,7 @@ struct HomeView: View {
     private var welcomeState: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Nova")
-                .font(.appFont(welcomeTitle * 0.55, weight: .semibold, design: .serif))
+                .font(.appFont(welcomeTitle * 0.55, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.7))
             Text("All your entertainment.\nOne place.")
                 .font(.appFont(welcomeTitle, weight: .bold))

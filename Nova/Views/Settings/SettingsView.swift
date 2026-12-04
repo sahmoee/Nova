@@ -55,9 +55,6 @@ struct SettingsView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    #if !os(macOS)
-                    heading
-                    #endif
                     searchField
                     if searchQuery.isEmpty {
                         if dynamicTypeSize.isAccessibilitySize {
@@ -87,18 +84,6 @@ struct SettingsView: View {
                     category.destination()
                 }
             }
-        }
-    }
-
-    private var heading: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("Nova", systemImage: "gearshape")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text("Settings")
-                .font(.largeTitle.weight(.bold))
-                .foregroundStyle(.primary)
-                .accessibilityAddTraits(.isHeader)
         }
     }
 
@@ -192,7 +177,7 @@ struct SettingsView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(Theme.Colors.textTertiary)
             TextField("Search settings", text: $settingsSearch, prompt:
-                PlatformCapabilities.platform == .mac ? Text("") : nil)
+                PlatformCapabilities.platform == .mac ? Text("") : Text("Search settings").foregroundStyle(Theme.Colors.textSecondary))
                 .textFieldStyle(.plain)
                 .font(.body)
                 #if os(macOS)

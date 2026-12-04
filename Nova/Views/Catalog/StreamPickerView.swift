@@ -26,11 +26,9 @@ struct StreamPickerView: View {
 
     @State private var streams: [StreamOption] = []
     @State private var deadStreamIDs: Set<String> = []
-    @State private var autoFailingOver = false
-    /// The most informative failure seen during one fail-over run. The last
-    /// source tried is often the least relevant (e.g. a link-less entry).
-    @State private var bestFailure: String?
-    @State private var lastPlayedStream: StreamOption?
+    @State private var showingManualSources = false
+    @State private var openingAutomatically = false
+    @State private var sourceNotice: String?
     @State private var state: ViewState = .loading
     @State private var resolvingStreamID: String?
     @State private var playable: MediaItem?
@@ -57,7 +55,7 @@ struct StreamPickerView: View {
     @State private var smartFilter = ParsedStreamFilter()
 
     // Group the list by source kind (Cloud, Torrent, SMB, Direct, Addon).
-    @State private var groupBySource = true
+    @State private var groupBySource = false
 
     enum ViewState: Equatable { case loading, loaded, empty, error(String) }
 
@@ -69,7 +67,10 @@ struct StreamPickerView: View {
         ZStack {
             Theme.Colors.appBackground.ignoresSafeArea()
 
-            switch state {
+            if openingAutomatically {
+                loadingContent
+            } else {
+                switch state {
             case .loading:
                 loadingContent
             case .empty:
@@ -86,6 +87,7 @@ struct StreamPickerView: View {
                 }
             case .loaded:
                 content
+                }
             }
         }
         .novaFullScreenCover(item: $playable) { item in
@@ -93,13 +95,11 @@ struct StreamPickerView: View {
             // or mini-bar remains visible during playback on any platform.
             NavigationStack {
                 PlayerView(item: item, series: catalog.isSeries ? catalog : nil, onStreamExpired: {
-                    // The stream the player was using died. Mark it and auto-play the next.
-                    if let dead = lastPlayedStream { markDead(dead) }
-                    if let next = nextCandidate() {
-                        startPlayback(next)
-                    } else {
-                        state = .error("All available sources have failed. Retry to check them again, or choose another title.")
-                    }
+                    showingManualSources = true
+                    // The viewer can return while an otherwise valid source
+                    // is still opening; only known resolution errors mark it dead.
+                    sourceNotice = nil
+                    state = .loaded
                 })
             }
         }
@@ -129,10 +129,21 @@ struct StreamPickerView: View {
         "\(catalog.contentID.stableKey)|\(epRef?.season ?? 0)|\(epRef?.number ?? 0)"
     }
 
+    private var automaticPlaybackRequested: Bool {
+        settings.autoSelectStream && !forceManual && !showingManualSources
+    }
+
     private var loadingMessage: String {
+        if openingAutomatically {
+            if let source = streams.first(where: { $0.id == resolvingStreamID }) {
+                let quality = source.quality == .unknown ? "" : " · \(source.quality.rawValue)"
+                return "Opening \(source.addonName)\(quality)…"
+            }
+            return "Getting playback ready…"
+        }
         let total = max(env.addonStore.streamAddons.count, addonProgress.count)
         let finished = addonProgress.values.filter { $0.phase != .started }.count
-        return total > 0 ? "Checking sources · \(finished) of \(total)" : "Finding streams…"
+        return total > 0 ? "Checking sources · \(finished) of \(total)" : "Checking your sources…"
     }
 
     private var loadingContent: some View {
@@ -140,10 +151,10 @@ struct StreamPickerView: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 HStack(alignment: .center, spacing: Theme.Spacing.md) {
                     PosterImage(url: catalog.posterURL,
-                                width: Theme.scaled(124, min: 64),
-                                height: Theme.scaled(186, min: 96), title: catalog.title)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Finding streams")
+                                width: Theme.scaled(92, min: 64),
+                                height: Theme.scaled(138, min: 96), title: catalog.title)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(openingAutomatically ? "Starting playback" : automaticPlaybackRequested ? "Finding the best source" : "Finding sources")
                             .font(.appFont(15, weight: .semibold))
                             .foregroundStyle(Theme.Colors.textSecondary)
                         Text(titleLine)
@@ -154,27 +165,39 @@ struct StreamPickerView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .accessibilityElement(children: .combine)
-
                 HStack(spacing: 10) {
                     ProgressView()
-                        .controlSize(.small)
                         .accessibilityHidden(true)
                     Text(loadingMessage)
                         .font(.appFont(16))
                         .foregroundStyle(Theme.Colors.textSecondary)
                 }
+                .accessibilityElement(children: .combine)
                 .padding(.vertical, Theme.Spacing.sm)
 
-                addonProgressPanel
-
+                if automaticPlaybackRequested || openingAutomatically {
+                    Button(action: chooseManually) {
+                        Label("Choose a Source", systemImage: "list.bullet")
+                    }
+                    .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                    .accessibilityHint("Stops automatic playback and lets you choose a source")
+                }
                 Button("Cancel") { cancelWork(); dismiss() }
                     .buttonStyle(NovaChipButtonStyle(providesSurface: true))
-                    .padding(.top, Theme.Spacing.sm)
             }
-            .frame(maxWidth: Theme.contentMaxWidth(980), alignment: .leading)
+            .padding(Theme.Spacing.md)
+            .frame(maxWidth: Theme.contentMaxWidth(730), alignment: .leading)
+            .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .padding(Theme.Spacing.edge)
             .frame(maxWidth: .infinity, alignment: .top)
         }
+    }
+
+    private func chooseManually() {
+        showingManualSources = true
+        userChoseSource = true
+        if openingAutomatically { cancelResolution() }
+        if !streams.isEmpty { state = .loaded }
     }
 
     /// The cause of an empty result drives the icon, message, and suggested action.
@@ -251,10 +274,24 @@ struct StreamPickerView: View {
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                Text(titleLine)
-                    .font(Theme.Font.screenTitle())
-                    .screenTitleStyle()
-                    .foregroundStyle(Theme.Colors.textPrimary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Choose a Source")
+                        .font(Theme.Font.screenTitle())
+                        .screenTitleStyle()
+                        .foregroundStyle(Theme.Colors.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(titleLine)
+                        .font(Theme.Font.sectionTitle())
+                        .foregroundStyle(Theme.Colors.textSecondary)
+                }
+                if let sourceNotice {
+                    Label(sourceNotice, systemImage: "info.circle")
+                        .font(.appFont(16, weight: .medium))
+                        .foregroundStyle(Theme.Colors.textPrimary)
+                        .padding(Theme.Spacing.md)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+                }
 
                 (dynamicTypeSize.isAccessibilitySize || Theme.isCompact
                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Spacing.sm))
@@ -321,16 +358,16 @@ struct StreamPickerView: View {
 
                 networkBanner
 
-                addonProgressPanel
+                if showFilters { addonProgressPanel }
+                if !showFilters, !isSearching {
+                    Button("Refresh Sources", action: startManualLoading)
+                        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                        .disabled(resolvingStreamID != nil)
+                }
 
                 if resolvingStreamID != nil {
-                    Button("Cancel Opening Source") {
-                        resolutionTask?.cancel()
-                        resolutionGeneration = UUID()
-                        resolvingStreamID = nil
-                        autoFailingOver = false
-                    }
-                    .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                    Button("Cancel Opening Source", action: cancelResolution)
+                        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
                 }
 
                 if groupBySource {
@@ -348,10 +385,11 @@ struct StreamPickerView: View {
 
                 if filteredStreams.isEmpty {
                     EmptyStateView(systemImage: "line.3.horizontal.decrease.circle", title: "No matching sources",
-                        message: isSearching ? "More sources are still being checked. You can also clear your filters." : "Your quality, source, size, or smart filters hide the available streams.",
+                        message: isSearching ? "More sources are still being checked." :
+                            anyFilterActive ? "Clear your filters to see more options." : "There are no other sources in this list. Refresh to check again.",
                         actionTitle: anyFilterActive ? "Clear All Filters" : "Retry Sources",
                         actionSystemImage: "arrow.counterclockwise",
-                        action: anyFilterActive ? resetFilters : startLoading)
+                        action: anyFilterActive ? resetFilters : startManualLoading)
                 }
             }
             .padding(Theme.Spacing.edge)
@@ -656,9 +694,10 @@ struct StreamPickerView: View {
                     .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Source: \(stream.addonName) · \(expectedPlayer(for: stream)) · Subtitles unknown until playback")
-                        .font(.appFont(13))
-                        .foregroundStyle(Theme.Colors.textSecondary)
+                    Text([stream.addonName, stream.sizeDisplay].compactMap { $0 }.joined(separator: " · "))
+                        .font(.appFont(17, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    confidenceBadge(StreamRanker.confidence(stream))
                     // "Previously used" marker: if this is the exact stream the user
                     // last played for this title, show when — e.g. "Used 6 hrs ago".
                     if let entry = previousEntry, entry.stream.id == stream.id {
@@ -667,9 +706,10 @@ struct StreamPickerView: View {
                     // Best-match labels (Best Overall, Fastest Start, etc.). Uses a
                     // wrapping layout so multiple labels flow onto new lines instead of
                     // being squeezed into vertical text.
-                    if !labels.isEmpty {
+                    let visibleLabels = showFilters ? labels : labels.filter { $0 == .bestOverall || $0.isWarning }
+                    if !visibleLabels.isEmpty {
                         WrapFlowLayout(spacing: 6, lineSpacing: 6) {
-                            ForEach(labels, id: \.rawValue) { label in
+                            ForEach(visibleLabels, id: \.rawValue) { label in
                                 matchLabel(label)
                             }
                         }
@@ -681,54 +721,27 @@ struct StreamPickerView: View {
                             ForEach(ruleTags) { StreamRuleTagChip(rule: $0) }
                         }
                     }
-                    // Playback confidence: an instant plain-language read.
-                    confidenceBadge(StreamRanker.confidence(stream))
-                    // Cinematic quality marks (boxd vibe) over Nova's parsed signals.
-                    StreamQualityChips(stream: stream)
-                    Text(stream.rawTitle)
-                        .font(.appFont(20, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                    // "Why this stream?" — a plain-language reason line for the top pick.
-                    if labels.contains(.bestOverall) {
-                        let reasons = StreamRanker.explain(stream, preferences: settings.streamPreferences)
-                        Text("Why: " + reasons.prefix(4).joined(separator: " · "))
-                            .font(.appFont(14))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                    }
-                    // Source health badges (Cached, Fast, 4K, HDR, Dolby, Low Seed
-                    // Risk, Local SMB, Cloud), parsed from the stream's title.
-                    if !stream.badges.isEmpty {
-                        #if os(tvOS)
-                        FlowLayout(spacing: 6) {
-                            ForEach(stream.badges) { badge in
-                                Label(badge.label, systemImage: badge.systemImage)
-                                    .font(.appFont(13, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .padding(.horizontal, 8).padding(.vertical, 4)
-                                    .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+                    if showFilters {
+                        StreamQualityChips(stream: stream)
+                        Text(stream.rawTitle)
+                            .font(.appFont(16, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                        WrapFlowLayout(spacing: Theme.Spacing.sm, lineSpacing: 6) {
+                            ForEach(StreamRowDetail.decode(rowDetailsRaw).filter { $0 != .addon && $0 != .size }) { detail in
+                                rowDetail(detail, for: stream)
                             }
                         }
-                        #else
-                        FlowBadges(badges: stream.badges)
-                        #endif
+                        .font(.appFont(15))
+                        .foregroundStyle(.secondary)
                     }
-                    WrapFlowLayout(spacing: Theme.Spacing.sm, lineSpacing: 6) {
-                        ForEach(StreamRowDetail.decode(rowDetailsRaw)) { detail in
-                            rowDetail(detail, for: stream)
-                        }
-                    }
-                    .font(.appFont(15))
-                    .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if !dynamicTypeSize.isAccessibilitySize && !Theme.isCompact { Spacer() }
                 if resolvingStreamID == stream.id {
                     VStack(spacing: 4) {
                         ProgressView().tint(.primary)
-                        Text(autoFailingOver ? "Trying next" : "Opening")
+                        Text("Opening")
                             .font(.appFont(12, weight: .semibold))
                     }
                 } else {
@@ -743,16 +756,9 @@ struct StreamPickerView: View {
         .novaRowStyle()
         .disabled(resolvingStreamID != nil)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Play \(stream.rawTitle)")
+        .accessibilityLabel("Play from \(stream.addonName)")
         .accessibilityValue([stream.quality.rawValue, stream.addonName, stream.isCached ? "Cached" : "Not verified cached", stream.sizeDisplay ?? "Size unknown", StreamRanker.confidence(stream).rawValue].joined(separator: ", "))
-        .accessibilityHint("Opens this source. Nova tries another source if it cannot play.")
-    }
-
-    private func expectedPlayer(for stream: StreamOption) -> String {
-        guard let url = stream.url else { return "Player route unknown until link resolution" }
-        let preview = MediaItem(title: catalog.title, sourceType: .directURL, playbackURL: url)
-        let name = PlaybackEngineRouter.shouldUseVLC(for: preview, preference: settings.builtInPlayer) ? "VLC" : "Apple Player"
-        return "Expected \(name) for listed URL; route can change after resolution"
+        .accessibilityHint("Plays this copy of the title.")
     }
 
     /// A single "Best Match" badge. Positive labels use the accent; the low-seeders
@@ -809,7 +815,7 @@ struct StreamPickerView: View {
                         .foregroundStyle(Theme.Colors.textSecondary)
                     Spacer()
                     if !isSearching {
-                        Button("Refresh Sources", action: startLoading)
+                        Button("Refresh Sources", action: startManualLoading)
                             .font(.appFont(15, weight: .semibold))
                             .padding(.horizontal, 14).padding(.vertical, 8)
                             .buttonStyle(NovaChipButtonStyle(providesSurface: true))
@@ -907,30 +913,41 @@ struct StreamPickerView: View {
 
     private func cancelWork() {
         loadTask?.cancel()
-        resolutionTask?.cancel()
         availabilityTask?.cancel()
         loadGeneration = UUID()
-        resolutionGeneration = UUID()
         isSearching = false
+        cancelResolution()
+    }
+
+    private func cancelResolution() {
+        resolutionTask?.cancel()
+        resolutionGeneration = UUID()
         resolvingStreamID = nil
-        autoFailingOver = false
+        openingAutomatically = false
+    }
+
+    private func startManualLoading() {
+        showingManualSources = true
+        startLoading()
     }
 
     private func startLoading() {
         cancelWork()
         let generation = loadGeneration
         deadStreamIDs.removeAll()
+        sourceNotice = nil
         userChoseSource = false
         loadTask = Task { await load(generation: generation) }
     }
 
-    private func startPlayback(_ stream: StreamOption) {
-        guard resolvingStreamID == nil else { return }
+    private func startPlayback(_ stream: StreamOption, automatically: Bool = false) {
+        guard resolvingStreamID == nil, playable == nil else { return }
         userChoseSource = true
+        sourceNotice = nil
+        openingAutomatically = automatically
         let generation = UUID()
         resolutionGeneration = generation
         resolvingStreamID = stream.id
-        bestFailure = nil
         resolutionTask = Task { await play(stream, generation: generation) }
     }
 
@@ -941,7 +958,6 @@ struct StreamPickerView: View {
         state = .loading
         streams = []
         resolvingStreamID = nil
-        autoFailingOver = false
         addonProgress = [:]
         // Progressive: show results as each addon responds. As soon as we have
         // any streams, flip to the loaded state so the user sees them building up.
@@ -952,7 +968,7 @@ struct StreamPickerView: View {
             onPartial: { partial in
                 guard !Task.isCancelled, generation == loadGeneration else { return }
                 self.streams = StreamRanker.dedupeByIdentity(partial).filter { !deadStreamIDs.contains($0.id) }
-                if !partial.isEmpty, self.state == .loading {
+                if !partial.isEmpty, self.state == .loading, !self.automaticPlaybackRequested {
                     self.state = .loaded
                 }
             },
@@ -970,73 +986,49 @@ struct StreamPickerView: View {
             .filter { !deadStreamIDs.contains($0.id) }
         if found.isEmpty { state = .empty; return }
 
-        // Batch Real-Debrid instant-availability: one request marks every torrent
-        // hash that is actually cached, instead of trusting addon labels alone.
-        // Verification refines badges/ranking, but never delays auto-play.
+        state = .loaded
+        if automaticPlaybackRequested, !userChoseSource, resolvingStreamID == nil, playable == nil {
+            let eligible = filteredStreams.filter {
+                StreamRanker.isAutomaticPlaybackCandidate($0, isSeries: catalog.isSeries, episode: epRef,
+                                                          requireCached: settings.requireCachedStreams,
+                                                          preferences: prefs)
+            }
+            if let best = eligible.first(where: { $0.id == previousEntry?.stream.id })
+                ?? StreamRanker.autoSelect(eligible, preferences: prefs, requireCached: settings.requireCachedStreams) {
+                startPlayback(best, automatically: true)
+                return
+            }
+            showingManualSources = true
+            sourceNotice = "Nova couldn’t confirm a source for automatic playback. You can choose one below."
+        }
+
+        // The manual picker keeps its existing one-batch cached badge refinement.
         availabilityTask = Task { await refreshInstantAvailability(preferences: prefs, generation: generation) }
-
-        // A user may already have chosen a progressive result. Never override that choice.
-        guard resolvingStreamID == nil, playable == nil, !userChoseSource else { return }
-
-        // Prefer the previously-used stream when resuming: if the user played a
-        // specific source before and it's still in the results, reuse it instead of
-        // re-running generic auto-select. Skipped when the user explicitly asked to
-        // pick manually.
-        if !forceManual,
-           let previous = StreamHistoryStore.shared.entry(catalogKey: catalog.contentID.stableKey,
-                                                          episode: epRef),
-           let match = filteredStreams.first(where: { $0.id == previous.stream.id && (!settings.requireCachedStreams || $0.isCached) }) {
-            state = .loaded
-            startPlayback(match)
-            return
-        }
-
-        // Auto-select path (skipped when the user explicitly chose to pick manually).
-        if settings.autoSelectStream, !forceManual,
-           let best = StreamRanker.autoSelect(filteredStreams,
-                                              preferences: prefs,
-                                              requireCached: settings.requireCachedStreams) {
-            state = .loaded
-            startPlayback(best)
-        } else {
-            state = .loaded
-        }
     }
 
     private func play(_ stream: StreamOption, generation: UUID) async {
         guard !Task.isCancelled, generation == resolutionGeneration else { return }
         resolvingStreamID = stream.id
-        defer { if generation == resolutionGeneration { resolvingStreamID = nil; autoFailingOver = false } }
+        defer { if generation == resolutionGeneration { resolvingStreamID = nil; openingAutomatically = false } }
         do {
             let item = try await env.catalog.makePlayable(
                 stream: stream, catalog: catalog, episode: episode
             )
             guard !Task.isCancelled, generation == resolutionGeneration else { return }
             env.library.add(item)
-            lastPlayedStream = stream
             // Remember this exact stream (and when) so Resume reuses it and the picker
             // can mark it "Used … ago".
             StreamHistoryStore.shared.record(stream,
                                              catalogKey: catalog.contentID.stableKey,
                                              episode: epRef)
+            showingManualSources = true
             playable = item
         } catch {
             guard !Task.isCancelled, generation == resolutionGeneration else { return }
-            // This stream failed to resolve — mark it dead, drop it from the list, and
-            // automatically try the next best candidate. Only surface an error if
-            // nothing is left to try.
             markDead(stream)
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            if bestFailure == nil || (error as? StreamResolveError)?.isSpecific ?? true {
-                bestFailure = message
-            }
-            if let next = nextCandidate() {
-                autoFailingOver = true
-                await play(next, generation: generation)
-            } else {
-                autoFailingOver = false
-                state = .error(bestFailure ?? message)
-            }
+            showingManualSources = true
+            sourceNotice = (error as? LocalizedError)?.errorDescription ?? "Couldn’t open that source. Choose another source or refresh the list."
+            state = .loaded
         }
     }
 
@@ -1066,11 +1058,7 @@ struct StreamPickerView: View {
         streams.removeAll { $0.id == stream.id }
     }
 
-    /// The next best still-alive stream to try, honoring the current filters and
-    /// preferring cached/instant sources first.
-    private func nextCandidate() -> StreamOption? {
-        filteredStreams.first { !deadStreamIDs.contains($0.id) && (!settings.requireCachedStreams || $0.isCached) }
-    }
+
 }
 
 // MARK: - Stream quality chips (boxd vibe)

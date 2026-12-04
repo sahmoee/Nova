@@ -26,6 +26,7 @@ struct MediaCard: View {
     var rank: Int? = nil
     /// Lets the shared card distinguish a direct playback action from opening details.
     var opensPlayback = false
+    var prefersResumeStill = false
     var topLeadingBadge: String? = nil
     let action: () -> Void
 
@@ -205,7 +206,7 @@ struct MediaCard: View {
             }
             .padding(8)
             .background {
-                if reduceTransparency { Capsule().fill(Color(white: 0.14)) }
+                if reduceTransparency { Capsule().fill(Theme.Colors.cardElevated) }
                 else { Capsule().fill(.ultraThinMaterial) }
             }
             .padding(10)
@@ -222,7 +223,7 @@ struct MediaCard: View {
                             .foregroundStyle(Theme.Colors.success)
                             .padding(6)
                             .background {
-                                if reduceTransparency { Circle().fill(Color(white: 0.14)) }
+                                if reduceTransparency { Circle().fill(Theme.Colors.cardElevated) }
                                 else { Circle().fill(.ultraThinMaterial) }
                             }
                             .padding(8)
@@ -238,7 +239,7 @@ struct MediaCard: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background {
-                        if reduceTransparency { Capsule().fill(Color(white: 0.14)) }
+                        if reduceTransparency { Capsule().fill(Theme.Colors.cardElevated) }
                         else { Capsule().fill(.ultraThinMaterial) }
                     }
                     .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
@@ -263,6 +264,16 @@ struct MediaCard: View {
 
     @ViewBuilder
     private var posterImage: some View {
+        if prefersResumeStill {
+            ResumeStillView(item: item) { ordinaryArtwork }
+                .frame(width: width, height: height)
+        } else {
+            ordinaryArtwork
+        }
+    }
+
+    @ViewBuilder
+    private var ordinaryArtwork: some View {
         if let url = artworkURL {
             CachedAsyncImage(url: url, maxPixel: 700) { image in
                 image

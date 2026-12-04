@@ -249,6 +249,40 @@ enum StreamRanker {
             ?? rank(streams, preferences: p).first
     }
 
+    /// Keep unattended playback to one high-confidence direct result. Manual
+    /// selection is still available for torrents, packs, and ambiguous labels.
+    static func isAutomaticPlaybackCandidate(_ stream: StreamOption,
+                                             isSeries: Bool,
+                                             episode: EpisodeRef?,
+                                             requireCached: Bool,
+                                             preferences: StreamPreferences) -> Bool {
+        guard let url = stream.url, url.scheme?.lowercased() == "https", url.host != nil,
+              stream.quality != .cam, (!requireCached || stream.isCached),
+              preferences.rules?.isHidden(stream) != true,
+              passesHardPreferences(stream, preferences) else { return false }
+
+        let labels = [stream.behaviorHints?.filename, stream.rawTitle].compactMap { $0 }
+        var detected: [(season: Int, episode: Int)] = []
+        // Common release names: S01E02, S1.E2, or 1x02. Reject packs/ranges
+        // (including S01E02E03 and S01E02-03) rather than guessing a file.
+        let markers = try? NSRegularExpression(pattern: #"(?i)(?<![a-z0-9])(?:s(\d{1,3})[ ._]*e(\d{1,4})|(\d{1,3})x(\d{1,4}))(?!\d)"#)
+        let packSuffix = try? NSRegularExpression(pattern: #"(?i)^\s*(?:[._ -]?e\d|[-–]\s*(?:s\d|e\d|\d{1,3}(?:[^0-9]|$)))"#)
+        for label in labels {
+            let value = label as NSString
+            for match in markers?.matches(in: label, range: NSRange(location: 0, length: value.length)) ?? [] {
+                let offset = match.range(at: 1).location == NSNotFound ? 3 : 1
+                guard let season = Int(value.substring(with: match.range(at: offset))),
+                      let number = Int(value.substring(with: match.range(at: offset + 1))) else { return false }
+                let suffix = value.substring(from: NSMaxRange(match.range))
+                if packSuffix?.firstMatch(in: suffix, range: NSRange(suffix.startIndex..., in: suffix)) != nil { return false }
+                detected.append((season, number))
+            }
+        }
+        if !isSeries { return episode == nil && detected.isEmpty }
+        guard let episode, !detected.isEmpty else { return false }
+        return detected.allSatisfy { $0.season == episode.season && $0.episode == episode.number }
+    }
+
     // MARK: - Parsing helpers
 
     static func parseQuality(from s: String) -> StreamQuality {

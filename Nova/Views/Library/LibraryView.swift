@@ -18,6 +18,8 @@ struct LibraryView: View {
     @StateObject private var profiles = ViewingProfileStore.shared
     @StateObject private var categoryStore = LibraryCategoryStore.shared
     @State private var filter: LibraryFilter = .recentlyAdded
+    @State private var libraryPage: LibrarySourcePage = .library
+    @State private var showSMBBrowser = false
     @State private var traktCatalog: [CatalogItem] = []
     @State private var traktLoading = false
     @State private var showCollectionPicker = false
@@ -39,6 +41,8 @@ struct LibraryView: View {
     @State private var checkingSMBAvailability = false
     @ObservedObject private var smbShares = SMBSharesModel.shared
     @State private var historyHeroIndex = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var trackedWatching: [CatalogItem] = []
     @State private var trackedTVWatchlist: [CatalogItem] = []
     @State private var trackedMovieWatchlist: [CatalogItem] = []
@@ -142,7 +146,9 @@ struct LibraryView: View {
             guard let shareID = item.metadata.smbShareID,
                   let path = item.metadata.smbPath,
                   let share = smbShares.shares.first(where: { $0.id == shareID }) else {
-                ToastCenter.shared.show("This SMB item needs a connected library folder. Rescan the folder in Settings.")
+                openLibraryPage(.smb)
+                showSMBBrowser = true
+                ToastCenter.shared.show("Open the saved share to reconnect this network copy.")
                 return
             }
             do {
@@ -152,7 +158,11 @@ struct LibraryView: View {
                                             size: item.metadata.fileSize, modifiedDate: nil)
                 var refreshed = item
                 refreshed.playbackURL = try await env.smb.streamURL(for: remote)
-                library.update(refreshed)
+                // A projected alternate is for this playback only. Keep the
+                // saved primary source unchanged.
+                if library.item(id: item.id)?.sourceType == .smb {
+                    library.update(refreshed)
+                }
                 selectedItem = refreshed
                 #if !os(macOS)
                 NovaQARuntime.shared.record("flow", "My Nova > SMB source refreshed > \(path)")
@@ -193,10 +203,12 @@ struct LibraryView: View {
                         optionsMenu
                     }
                     .padding(.horizontal, Theme.Spacing.edge)
-                    libraryQuickActions
+                    libraryPageSwitch.padding(.horizontal, Theme.Spacing.edge)
+                    if libraryPage == .library { libraryQuickActions }
+                    else { smbManagementControls.padding(.horizontal, Theme.Spacing.edge) }
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                            trackerRails
+                            if libraryPage == .library { trackerRails }
                             libraryResultsContent(useReusableGrid: false)
                         }
                         .padding(.bottom, Theme.Spacing.xl)
@@ -204,7 +216,15 @@ struct LibraryView: View {
                 }
                 .navigationTitle("Library")
                 #else
-                if Theme.isCompact { compactMyNovaFeed } else { wideMyNovaLayout }
+                GeometryReader { geometry in
+                    let topInset = geometry.safeAreaInsets.top
+                    Group {
+                        if Theme.isCompact { compactMyNovaFeed(topInset: topInset) }
+                        else { wideMyNovaLayout(topInset: topInset) }
+                    }
+                    .ignoresSafeArea(.container, edges: .top)
+                }
+                .toolbar(.hidden, for: .navigationBar)
                 #endif
             }
             .sheet(isPresented: $showStats) {
@@ -225,6 +245,7 @@ struct LibraryView: View {
             .navigationDestination(for: CatalogItem.self) { item in
                 ContentDetailView(item: item)
             }
+            .navigationDestination(isPresented: $showSMBBrowser) { SMBListView() }
         }
         .onChange(of: nav.pendingContentKey) { _, key in
             openPendingContent(key)
@@ -258,9 +279,6 @@ struct LibraryView: View {
             if let first = items.first {
                 ArtworkHeaderCoordinator.shared.select(first, in: .library)
             }
-        }
-        .onChange(of: settings.showSMBSeparately) { _, on in
-            if !on && filter == .smb { filter = .recentlyAdded }
         }
         .sheet(isPresented: $showCollectionPicker) { CollectionPickerSheet() }
         .alert("Clear Continue Watching?", isPresented: $confirmClearContinueWatching) {
@@ -299,19 +317,32 @@ struct LibraryView: View {
     }
 
     #if os(tvOS)
-    /// tvOS keeps the library's actual results directly below a single filter row.
-    /// The phone/tablet feed and its artwork header remain independent.
+    /// Extend the header artwork into TV overscan without moving the remote's
+    /// focusable controls out of the safe area.
     private var tvLibraryLayout: some View {
         GeometryReader { geometry in
             let spacing: CGFloat = 42
             let width = max(1, (geometry.size.width - TVReferenceStyle.edge * 2 - spacing * 5) / 6)
+            let topInset = geometry.safeAreaInsets.top
+            let overscan = min(geometry.safeAreaInsets.leading, geometry.safeAreaInsets.trailing)
             VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    TVPageHeading(title: "Library", systemImage: "books.vertical.fill")
-                    Spacer()
-                    tvLibraryOptions
+                libraryMarquee(topInset: topInset, height: hasLibraryHeroArt ? 188 : 144) {
+                    HStack {
+                        TVPageHeading(title: libraryPage.title, systemImage: libraryPage.symbol)
+                        Spacer()
+                        if libraryPage == .library { tvLibraryOptions }
+                        else { smbManagementControls }
+                    }
+                    .padding(.horizontal, TVReferenceStyle.edge + overscan)
+                    .padding(.bottom, 20)
                 }
-                tvLibraryFilters
+                .frame(width: geometry.size.width + 2 * overscan)
+                .padding(.horizontal, -overscan)
+
+                libraryPageSwitch.padding(.horizontal, TVReferenceStyle.edge)
+                if libraryPage == .library {
+                    tvLibraryFilters.padding(.horizontal, TVReferenceStyle.edge)
+                }
                 ScrollView(.vertical, showsIndicators: false) {
                     if tvDisplayedItems.isEmpty {
                         tvLibraryEmptyState
@@ -328,11 +359,10 @@ struct LibraryView: View {
                     }
                 }
                 .scrollClipDisabled()
+                .padding(.horizontal, TVReferenceStyle.edge)
             }
-            .padding(.horizontal, TVReferenceStyle.edge)
-            .padding(.top, TVReferenceStyle.top)
+            .ignoresSafeArea(.container, edges: .top)
         }
-        .ignoresSafeArea()
         .tvRootMenu()
         .toolbar(.hidden, for: .navigationBar)
         .task(id: library.items.map(\.contentKey)) { await loadTVGenres() }
@@ -383,16 +413,18 @@ struct LibraryView: View {
             }
             .buttonStyle(TVReferenceButtonStyle(selected: typeFilter != .all))
 
-            Menu {
-                Picker("Sort", selection: $sortOrder) {
-                    ForEach(LibrarySortOrder.allCases) { order in
-                        Text(order == .recentlyAdded ? "Default" : order.title).tag(order)
+            if !usesCollectionOrder {
+                Menu {
+                    Picker("Sort", selection: $sortOrder) {
+                        ForEach(LibrarySortOrder.allCases) { order in
+                            Text(order == .recentlyAdded ? "Default" : order.title).tag(order)
+                        }
                     }
+                } label: {
+                    tvFilterLabel(sortOrder == .recentlyAdded ? "Default" : sortOrder.title)
                 }
-            } label: {
-                tvFilterLabel(sortOrder == .recentlyAdded ? "Default" : sortOrder.title)
+                .buttonStyle(TVReferenceButtonStyle(selected: sortOrder != .recentlyAdded))
             }
-            .buttonStyle(TVReferenceButtonStyle(selected: sortOrder != .recentlyAdded))
 
             Text("\(tvDisplayedItems.count) \(tvDisplayedItems.count == 1 ? "item" : "items")")
                 .font(.appFont(28))
@@ -480,13 +512,6 @@ struct LibraryView: View {
                 }
             }
             Divider()
-            NavigationLink { SMBListView() } label: {
-                Label("SMB Shares", systemImage: "externaldrive.connected.to.line.below")
-            }
-            NavigationLink { LibraryFoldersView() } label: {
-                Label("Library Folders", systemImage: "folder")
-            }
-            Toggle("Show SMB Separately", isOn: $settings.showSMBSeparately)
             NavigationLink { LibraryCategoryManagerView() } label: {
                 Label("Edit Library Categories", systemImage: "rectangle.3.group")
             }
@@ -619,9 +644,11 @@ struct LibraryView: View {
 
     private var tvDisplayedItems: [MediaItem] {
         let items = displayedItems.filter { item in
-            guard let selectedGenre else { return true }
+            guard libraryPage == .library, let selectedGenre else { return true }
             return tvGenres(for: item).contains { $0.caseInsensitiveCompare(selectedGenre) == .orderedSame }
         }
+        // Genre filtering preserves the saved sequence for a pinned collection.
+        guard !usesCollectionOrder else { return items }
         // A deterministic tie break keeps equal-year/date rows from jumping while
         // artwork and remote metadata arrive.
         return items.sorted { left, right in
@@ -682,6 +709,12 @@ struct LibraryView: View {
 
     private var tvLibraryEmptyState: some View {
         VStack(spacing: 20) {
+            if libraryPage == .smb {
+                Image(systemName: LibrarySourcePage.smb.symbol).font(.appFont(50, weight: .light))
+                Text(emptyTitle).font(.appFont(32, weight: .semibold))
+                Text(emptyMessage).font(.appFont(24)).foregroundStyle(.white.opacity(0.7))
+                smbBrowseButton.padding(.top, 8)
+            } else {
             Image(systemName: "books.vertical").font(.appFont(50, weight: .light))
             Text(tvHasFilters ? "No matching titles" : "Your library is empty")
                 .font(.appFont(32, weight: .semibold))
@@ -697,6 +730,7 @@ struct LibraryView: View {
             }
             .padding(.top, 8)
             .buttonStyle(TVReferenceButtonStyle())
+            }
         }
         .foregroundStyle(.white)
     }
@@ -715,34 +749,139 @@ struct LibraryView: View {
     }
     #endif
 
+    #if os(iOS)
     /// One Netflix-style feed on iPhone. The hero, shortcuts, tracking rails, and
     /// Recently Added grid share this ScrollView, so the grid never behaves like a
     /// second independently scrolling page.
-    private var compactMyNovaFeed: some View {
+    private func compactMyNovaFeed(topInset: CGFloat) -> some View {
         ScrollView(.vertical, showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                cleanHeader
-                libraryQuickActions
-                trackerRails
+                cleanHeader(topInset: topInset)
+                libraryPageSwitch.padding(.horizontal, Theme.Spacing.edge)
+                if libraryPage == .library {
+                    libraryQuickActions
+                    trackerRails
+                }
                 libraryResultsContent(useReusableGrid: false)
+                    .simultaneousGesture(libraryPageSwipe)
             }
             .padding(.bottom, Theme.Spacing.xl)
         }
-        .ignoresSafeArea(edges: .top)
     }
 
-    private var wideMyNovaLayout: some View {
+    private func wideMyNovaLayout(topInset: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            cleanHeader
-            libraryQuickActions
-            trackerRails
+            cleanHeader(topInset: topInset)
+            libraryPageSwitch.padding(.horizontal, Theme.Spacing.edge)
+            if libraryPage == .library {
+                libraryQuickActions
+                trackerRails
+            }
             libraryResultsContent(useReusableGrid: true)
+                .simultaneousGesture(libraryPageSwipe)
         }
+    }
+
+    private var libraryPageSwipe: some Gesture {
+        DragGesture(minimumDistance: 28).onEnded { value in
+            let x = value.translation.width
+            let y = value.translation.height
+            guard abs(x) > 64, abs(x) > abs(y) * 1.6 else { return }
+            openLibraryPage(x < 0 ? .smb : .library)
+        }
+    }
+    #endif
+
+    private func openLibraryPage(_ page: LibrarySourcePage) {
+        guard page != libraryPage else { return }
+        endBulk()
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            libraryPage = page
+        }
+        if page == .smb { Task { await refreshSMBAvailability() } }
+    }
+
+    private var libraryPageSwitch: some View {
+        HStack(spacing: 8) {
+            librarySourceButton(.library)
+            librarySourceButton(.smb)
+            Spacer(minLength: 0)
+        }
+        #if os(tvOS)
+        .focusSection()
+        #endif
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Library sources")
+    }
+
+    private func librarySourceButton(_ page: LibrarySourcePage) -> some View {
+        let selected = libraryPage == page
+        let title = Label(page.title, systemImage: page.symbol)
+        return Button { openLibraryPage(page) } label: {
+            #if os(tvOS)
+            title
+            #else
+            title
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+                .padding(.horizontal, 14)
+                .background {
+                    if selected { Capsule().fill(Theme.Colors.controlGlass) }
+                }
+            #endif
+        }
+        #if os(tvOS)
+        .buttonStyle(TVReferenceButtonStyle(selected: selected, horizontalPadding: 18))
+        #else
+        .buttonStyle(.plain)
+        .foregroundStyle(selected ? Theme.Colors.textPrimary : Theme.Colors.textSecondary)
+        #endif
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("nova.library.page." + page.rawValue)
+    }
+
+    private var smbManagementControls: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            smbBrowseButton
+            NavigationLink { LibraryFoldersView() } label: {
+                Label("Scan Folders", systemImage: "folder.badge.plus")
+                    #if !os(tvOS)
+                    .font(.appFont(15, weight: .semibold))
+                    .frame(minHeight: 44)
+                    .padding(.horizontal, 12)
+                    .background(Theme.Colors.controlGlass, in: Capsule())
+                    #endif
+            }
+            #if os(tvOS)
+            .buttonStyle(TVReferenceButtonStyle(horizontalPadding: 18))
+            #else
+            .buttonStyle(.plain)
+            #endif
+            .accessibilityIdentifier("nova.library.smb.folders")
+        }
+    }
+
+    private var smbBrowseButton: some View {
+        Button { showSMBBrowser = true } label: {
+            Label("SMB Shares", systemImage: "folder")
+                #if !os(tvOS)
+                .font(.appFont(15, weight: .semibold))
+                .frame(minHeight: 44)
+                .padding(.horizontal, 12)
+                .background(Theme.Colors.controlGlass, in: Capsule())
+                #endif
+        }
+        #if os(tvOS)
+        .buttonStyle(TVReferenceButtonStyle(horizontalPadding: 18))
+        #else
+        .buttonStyle(.plain)
+        #endif
+        .accessibilityIdentifier("nova.library.smb.shares")
     }
 
     @ViewBuilder
     private func libraryResultsContent(useReusableGrid: Bool) -> some View {
-        if !displayedItems.isEmpty { librarySectionHeader }
+        if !displayedItems.isEmpty && libraryPage == .library { librarySectionHeader }
         if isTraktTab {
             traktGrid
         } else if displayedItems.isEmpty {
@@ -868,15 +1007,17 @@ struct LibraryView: View {
                 .screenTitleStyle()
                 .foregroundStyle(Theme.Colors.textPrimary)
             Spacer()
-            Menu {
-                Picker("Sort", selection: $sortOrder) {
-                    ForEach(LibrarySortOrder.allCases) { Label($0.title, systemImage: $0.systemImage).tag($0) }
+            if !usesCollectionOrder {
+                Menu {
+                    Picker("Sort", selection: $sortOrder) {
+                        ForEach(LibrarySortOrder.allCases) { Label($0.title, systemImage: $0.systemImage).tag($0) }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down.circle")
+                        .font(.appFont(20))
+                        .foregroundStyle(Theme.Colors.accent)
+                        .accessibilityLabel("Sort Library")
                 }
-            } label: {
-                Image(systemName: "arrow.up.arrow.down.circle")
-                    .font(.appFont(20))
-                    .foregroundStyle(Theme.Colors.accent)
-                    .accessibilityLabel("Sort Library")
             }
             Button {
                 bulkEditing.toggle()
@@ -925,92 +1066,118 @@ struct LibraryView: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// History artwork with one consolidated options menu. Filters,
-    /// sorting, collections, and editing no longer consume two persistent rows.
+    private var libraryHeroItems: [MediaItem] {
+        library.viewingHistoryHeroItems.filter {
+            ($0.backdropURL != nil || $0.posterURL != nil)
+                && LibrarySourcePartition.copy($0, for: libraryPage, reachableShares: authenticatedSMBShareIDs) != nil
+        }
+    }
+
+    private var hasLibraryHeroArt: Bool { !libraryHeroItems.isEmpty }
+
+    private var reducesLibraryArtworkMotion: Bool {
+        HomeArtworkMotionPolicy.reduced(system: reduceMotion, preferences: profiles.preferences)
+    }
+
+    #if os(iOS)
+    /// The Library controls stay below the menu's safe zone while the art
+    /// continues to the edge of the screen, like Home.
     @ViewBuilder
-    private var cleanHeader: some View {
-        let heroes = library.viewingHistoryHeroItems
-        ZStack(alignment: .top) {
-            if !heroes.isEmpty {
-                let item = heroes[min(historyHeroIndex, heroes.count - 1)]
-                historyHeroArtwork(item)
-                    .id(item.contentKey)
-                    .transition(.opacity)
-            } else {
-                LinearGradient(colors: [Theme.Colors.backgroundElevated, Theme.Colors.background],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-            }
-
-            LinearGradient(colors: [
-                Theme.Colors.background.opacity(0.12),
-                .clear,
-                Theme.Colors.background.opacity(0.28),
-                Theme.Colors.background
-            ], startPoint: .top, endPoint: .bottom)
-
+    private func cleanHeader(topInset: CGFloat) -> some View {
+        let height: CGFloat = hasLibraryHeroArt
+            ? (Theme.isCompact ? 170 : 205)
+            : (Theme.isCompact ? 112 : 128)
+        libraryMarquee(topInset: topInset, height: height) {
             CenteredScreenToolbar {
                 Color.clear.frame(width: 0, height: 0)
-                Text("Library")
-                .font(.appFont(Theme.isCompact ? 30 : 44, weight: .bold))
+                Text(libraryPage.title)
+                    .font(.appFont(Theme.isCompact ? 30 : 44, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
-
-                optionsMenu
-            }
-            .padding(.horizontal, Theme.Spacing.edge)
-            .padding(.top, Theme.isCompact ? 54 : 24)
-        }
-        // Reach behind the status bar and retain enough vertical room to show the
-        // complete selected artwork. The backdrop itself uses aspect-fit over a
-        // blurred full-bleed copy, so this never widens or distorts a poster.
-        .frame(height: Theme.isCompact ? 220 : 260)
-        .clipped()
-        .animation(profiles.preferences.reduceArtworkMotion ? nil : Theme.Motion.crossfade,
-                   value: historyHeroIndex)
-        .task(id: heroes.map(\.contentKey)) {
-            historyHeroIndex = min(historyHeroIndex, max(heroes.count - 1, 0))
-            guard heroes.count > 1 else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(12))
-                guard !Task.isCancelled else { return }
-                withAnimation(Theme.Motion.crossfade) {
-                    historyHeroIndex = (historyHeroIndex + 1) % heroes.count
+                    .accessibilityAddTraits(.isHeader)
+                Group {
+                    if libraryPage == .library { optionsMenu }
+                    else {
+                        Menu {
+                            Button { showSMBBrowser = true } label: {
+                                Label("SMB Shares", systemImage: "folder")
+                            }
+                            NavigationLink { LibraryFoldersView() } label: {
+                                Label("Scan Folders", systemImage: "folder.badge.plus")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .frame(width: 44, height: 44)
+                                .background(Theme.Colors.controlGlass, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("SMB options")
+                        .accessibilityIdentifier("nova.library.smb.options")
+                    }
                 }
             }
+            .padding(.horizontal, Theme.Spacing.edge)
+            .padding(.bottom, 14)
         }
+        .simultaneousGesture(libraryPageSwipe)
 
-        if !library.allTags.isEmpty {
-            tagFilterRow
-        }
-        if bulkEditing {
-            bulkBar
-        }
+        if libraryPage == .library && !library.allTags.isEmpty { tagFilterRow }
+        if bulkEditing { bulkBar }
     }
+    #endif
 
-    @ViewBuilder
-    private func historyHeroArtwork(_ item: MediaItem) -> some View {
-        if let url = item.backdropURL ?? item.posterURL {
+    #if os(iOS) || os(tvOS)
+    private func libraryMarquee<Controls: View>(topInset: CGFloat, height: CGFloat,
+                                                 @ViewBuilder controls: () -> Controls) -> some View {
+        let heroes = libraryHeroItems
+        let hero = heroes.isEmpty ? nil : heroes[min(historyHeroIndex, heroes.count - 1)]
+        let artwork = hero?.backdropURL ?? hero?.posterURL
+        let shouldRotate = !reducesLibraryArtworkMotion && nav.selection == .library
+            && path.isEmpty && detailItem == nil && selectedItem == nil && scenePhase == .active
+        return ZStack(alignment: .bottom) {
             GeometryReader { geometry in
-                CachedAsyncImage(url: url, maxPixel: 1600) { image in
-                    ZStack {
-                        image.resizable().aspectRatio(contentMode: .fill)
-                            .blur(radius: 20).scaleEffect(1.08)
-                        image.resizable().aspectRatio(contentMode: .fit)
-                    }
+                CachedAsyncImage(url: artwork, maxPixel: 1920) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
-                    Theme.Colors.backgroundElevated
+                    LinearGradient(colors: [Theme.Colors.backgroundElevated, Theme.Colors.background],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
+                .id(artwork)
+                .transition(.opacity)
             }
-            .accessibilityLabel("Recently watched: \(item.displayTitle)")
-        } else {
-            LinearGradient(colors: [Theme.Colors.cardElevated, Theme.Colors.background],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-                .accessibilityLabel("Recently watched: \(item.displayTitle)")
+            .accessibilityHidden(true)
+
+            LinearGradient(stops: [
+                .init(color: .black.opacity(0.70), location: 0),
+                .init(color: .black.opacity(0.20), location: 0.22),
+                .init(color: .clear, location: 0.43),
+                .init(color: .black.opacity(0.24), location: 0.60),
+                .init(color: Theme.Colors.background.opacity(0.96), location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            controls()
         }
+        .frame(height: height + topInset)
+        .frame(maxWidth: .infinity)
+        .clipShape(.rect(cornerRadius: PlatformCapabilities.platform == .appleTV ? 32 : 26))
+        .animation(reducesLibraryArtworkMotion ? nil : Theme.Motion.crossfade, value: artwork)
+        .onChange(of: heroes.map(\.contentKey)) { _, _ in historyHeroIndex = 0 }
+        .task(id: shouldRotate ? heroes.map(\.contentKey) : []) {
+            guard shouldRotate, heroes.count > 1 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(12))
+                guard !Task.isCancelled else { return }
+                historyHeroIndex = (historyHeroIndex + 1) % heroes.count
+            }
+        }
+        .accessibilityIdentifier("nova.library.marquee")
     }
+    #endif
 
     private var watchNightDestination: some View {
         WatchNightView { item in
@@ -1041,14 +1208,13 @@ struct LibraryView: View {
                     Text(target.title).tag(target)
                 }
             }
-            Picker("Sort", selection: $sortOrder) {
-                ForEach(LibrarySortOrder.allCases) { Label($0.title, systemImage: $0.systemImage).tag($0) }
+            if !usesCollectionOrder {
+                Picker("Sort", selection: $sortOrder) {
+                    ForEach(LibrarySortOrder.allCases) { Label($0.title, systemImage: $0.systemImage).tag($0) }
+                }
             }
             Toggle(isOn: $hideWatched) {
                 Label("Hide Watched", systemImage: "checkmark.circle.badge.xmark")
-            }
-            Toggle(isOn: $settings.showSMBSeparately) {
-                Label("Show SMB Separately", systemImage: "externaldrive.connected.to.line.below")
             }
             NavigationLink { MediaServersView() } label: {
                 Label("Media Servers", systemImage: "play.tv")
@@ -1222,7 +1388,7 @@ struct LibraryView: View {
     private var librarySummaryText: String {
         let count = displayedItems.count
         let itemWord = count == 1 ? "item" : "items"
-        if checkingSMBAvailability && filter == .smb {
+        if checkingSMBAvailability && libraryPage == .smb {
             return "Checking connected SMB folders…"
         }
         if isTraktTab {
@@ -1245,7 +1411,6 @@ struct LibraryView: View {
         case .recentlyAdded:    return "clock"
         case .favorites:        return "star"
         case .continueWatching: return "play.circle"
-        case .smb:              return "externaldrive.connected.to.line.below"
         case .mediaServers:     return "play.tv"
         case .traktWatchlist:   return "text.badge.star"
         case .traktTrending:    return "flame"
@@ -1287,7 +1452,6 @@ struct LibraryView: View {
 
     private var activeFilters: [LibraryFilter] {
         var f = categoryStore.visibleFilters
-        if settings.showSMBSeparately && !authenticatedSMBShareIDs.isEmpty { f.append(.smb) }
         if !env.mediaServers.connections.isEmpty { f.append(.mediaServers) }
         for idString in settings.pinnedCollections {
             if let id = UUID(uuidString: idString),
@@ -1304,7 +1468,7 @@ struct LibraryView: View {
         return categoryStore.title(for: f)
     }
 
-    private var isTraktTab: Bool { filter == .traktWatchlist || filter == .traktTrending }
+    private var isTraktTab: Bool { libraryPage == .library && (filter == .traktWatchlist || filter == .traktTrending) }
 
     // MARK: - Per-profile filter persistence
     /// Library sort/filter/type/hide-watched are remembered independently for each
@@ -1383,33 +1547,35 @@ struct LibraryView: View {
         }
     }
 
+    private var usesCollectionOrder: Bool {
+        if libraryPage == .library, case .collection = filter { return true }
+        return false
+    }
+
     private var displayedItems: [MediaItem] {
-        var base: [MediaItem]
+        let partition = { (items: [MediaItem]) in
+            items.compactMap { LibrarySourcePartition.copy($0, for: libraryPage, reachableShares: authenticatedSMBShareIDs) }
+        }
+        if libraryPage == .smb {
+            let visible = partition(library.items).filter { !$0.isHidden }
+            return sortItems(LibrarySourcePartition.uniqueMovies(in: library.collapseToShow(visible)))
+        }
+
+        var input: [MediaItem]
         switch filter {
-        case .recentlyAdded:     base = library.libraryEntries
-        case .favorites:         base = library.favorites
-        case .continueWatching:  base = library.continueWatching
-        case .smb:               base = library.libraryEntries.filter { $0.sourceType == .smb }
-        case .mediaServers:      base = library.libraryEntries.filter { $0.metadata.mediaServerID != nil }
+        case .recentlyAdded:      input = library.items
+        case .favorites:          input = library.items.filter(\.isFavorite)
+        case .continueWatching:   input = library.items.filter(\.hasResumePoint)
+        case .mediaServers:       input = library.items
         case .traktWatchlist, .traktTrending:
-            base = []   // Trakt tabs render their own catalog grid
+            input = []   // Trakt tabs render their own catalog grid
         case .collection(let id):
             if let c = library.collections.first(where: { $0.id == id }) {
-                base = library.items(in: c)
-            } else { base = [] }
+                input = library.items(in: c)
+            } else { input = [] }
         }
-        // SMB records remain safely stored, but are only surfaced while their saved
-        // share has just connected/authenticated and its configured folder exists.
-        // This prevents stale network entries from cluttering My Nova after a share
-        // is removed, signed out, or goes offline.
-        base = base.filter { item in
-            guard item.sourceType == .smb else { return true }
-            guard let shareID = item.metadata.smbShareID else { return false }
-            return authenticatedSMBShareIDs.contains(shareID)
-        }
-        if settings.showSMBSeparately && filter != .smb {
-            base = base.filter { $0.sourceType != .smb }
-        }
+        var base = partition(input)
+        if filter == .mediaServers { base = base.filter { $0.metadata.mediaServerID != nil } }
         var result: [MediaItem]
         switch typeFilter {
         case .all:    result = base
@@ -1434,7 +1600,8 @@ struct LibraryView: View {
         // Collections, favorites, source filters, and the main library all use the
         // same one-card-per-series rule. The chosen card is the latest watched
         // episode, never a separate card for every episode.
-        return sortItems(library.collapseToShow(result))
+        let collapsed = library.collapseToShow(result)
+        return sortItems(usesCollectionOrder ? collapsed : LibrarySourcePartition.uniqueMovies(in: collapsed))
     }
 
     /// Revalidates each configured SMB source using the same authenticated connect
@@ -1477,16 +1644,13 @@ struct LibraryView: View {
 
         guard shares == smbShares.shares, folders == env.libraryFolders.folders else { return }
         authenticatedSMBShareIDs = verified
-        if filter == .smb && verified.isEmpty {
-            filter = .recentlyAdded
-        }
     }
 
-    /// Applies the active sort order.
-    /// Applies the active sort order. Ties fall back to the stable content key (as on
-    /// tvOS) so equal years/titles/dates don't reshuffle while artwork and metadata load.
+    /// Keeps a pinned collection in its saved order. Other sections use the active
+    /// sort and a stable content-key tie break while artwork and metadata load.
     private func sortItems(_ items: [MediaItem]) -> [MediaItem] {
-        items.sorted { left, right in
+        guard !usesCollectionOrder else { return items }
+        return items.sorted { left, right in
             switch sortOrder {
             case .recentlyAdded:
                 if left.addedDate != right.addedDate { return left.addedDate > right.addedDate }
@@ -1633,6 +1797,10 @@ struct LibraryView: View {
     }
 
     private var emptyMessage: String {
+        if libraryPage == .smb {
+            if checkingSMBAvailability { return "Nova is checking your saved network shares." }
+            return "Connect to a share or open SMB Shares to browse your network folders."
+        }
         if showingHidden { return "Hidden titles appear here after you hide them from the main library." }
         if activeTag != nil { return "No titles match this tag with the current filters." }
         if hideWatched { return "Everything in this view is already watched, or nothing matches the current filters." }
@@ -1644,6 +1812,9 @@ struct LibraryView: View {
     }
 
     private var emptyTitle: String {
+        if libraryPage == .smb {
+            return checkingSMBAvailability ? "Checking SMB shares…" : "No connected SMB titles"
+        }
         if showingHidden { return "No hidden items" }
         if activeTag != nil { return "No tagged items" }
         switch filter {
@@ -1654,6 +1825,7 @@ struct LibraryView: View {
     }
 
     private var emptyIcon: String {
+        if libraryPage == .smb { return LibrarySourcePage.smb.symbol }
         if showingHidden { return "eye.slash" }
         if activeTag != nil { return "tag" }
         switch filter {
@@ -1664,6 +1836,7 @@ struct LibraryView: View {
     }
 
     private var emptyActionTitle: String? {
+        if libraryPage == .smb { return "Browse SMB Shares" }
         if showingHidden || activeTag != nil || hideWatched { return "Reset Filters" }
         switch filter {
         case .favorites:        return nil
@@ -1673,6 +1846,7 @@ struct LibraryView: View {
     }
 
     private var emptyActionSystemImage: String? {
+        if libraryPage == .smb { return "folder" }
         if showingHidden || activeTag != nil || hideWatched { return "line.3.horizontal.decrease.circle" }
         switch filter {
         case .continueWatching: return "magnifyingglass"
@@ -1682,6 +1856,7 @@ struct LibraryView: View {
     }
 
     private func emptyAction() {
+        if libraryPage == .smb { showSMBBrowser = true; return }
         if showingHidden || activeTag != nil || hideWatched {
             showingHidden = false
             activeTag = nil
@@ -1695,6 +1870,73 @@ struct LibraryView: View {
         default:                nav.selection = .settings
         }
     }
+}
+
+// MARK: - Source shelf partition
+
+enum LibrarySourcePage: String, CaseIterable, Identifiable {
+    case library, smb
+    var id: Self { self }
+    var title: String { self == .library ? "Library" : "SMB" }
+    var symbol: String { self == .library ? "books.vertical.fill" : "externaldrive.connected.to.line.below" }
+}
+
+enum LibrarySourcePartition {
+    /// A merged title may have a legitimate copy on each page. Projections
+    /// reuse its ID and watch state, but never change its saved primary source.
+    static func copy(_ item: MediaItem, for page: LibrarySourcePage,
+                     reachableShares: Set<UUID>) -> MediaItem? {
+        let primaryMatches = (item.sourceType == .smb) == (page == .smb)
+        var copy = item
+        if !primaryMatches {
+            guard let location = item.alternateSources.first(where: {
+                ($0.sourceType == .smb) == (page == .smb)
+            }) else { return nil }
+            copy.sourceType = location.sourceType
+            copy.playbackURL = location.playbackURL
+            copy.metadata.mediaServerID = location.mediaServerID
+            copy.metadata.mediaServerItemID = location.mediaServerItemID
+        }
+        if page == .smb {
+            if let shareID = copy.metadata.smbShareID {
+                guard reachableShares.contains(shareID) else { return nil }
+            } else {
+                // Older merged alternates didn't retain their SMB paths.
+                // Show that saved copy with connected shares, but require browsing
+                // again rather than trying its stale bridge URL.
+                guard !primaryMatches, !reachableShares.isEmpty else { return nil }
+            }
+        }
+        return copy
+    }
+
+    static func uniqueMovies(in items: [MediaItem]) -> [MediaItem] {
+        var positions: [String: Int] = [:]
+        var result: [MediaItem] = []
+        for item in items {
+            guard !item.isSeries, item.sourceType != .liveTV else {
+                result.append(item)
+                continue
+            }
+            let key = item.contentID?.stableKey.nonUnknownMovieKey
+                ?? "movie:\(item.title.lowercased())|\(item.metadata.year.map(String.init) ?? "")"
+            if let index = positions[key] {
+                let old = result[index]
+                if (item.lastPlayedDate ?? .distantPast, item.lastPlayedPosition, item.addedDate)
+                    > (old.lastPlayedDate ?? .distantPast, old.lastPlayedPosition, old.addedDate) {
+                    result[index] = item
+                }
+            } else {
+                positions[key] = result.count
+                result.append(item)
+            }
+        }
+        return result
+    }
+}
+
+private extension String {
+    var nonUnknownMovieKey: String? { hasPrefix("unknown:") ? nil : self }
 }
 
 #if os(tvOS)
@@ -1798,13 +2040,11 @@ private final class LibraryCategoryStore: ObservableObject {
     ]
 
     private init() {
-        if let data = UserDefaults.standard.data(forKey: key),
-           let saved = try? JSONDecoder().decode([LibraryCategoryPreference].self, from: data),
-           !saved.isEmpty {
-            categories = saved
-        } else {
-            categories = Self.defaults
-        }
+        let saved = UserDefaults.standard.data(forKey: key)
+            .flatMap { try? JSONDecoder().decode([LibraryCategoryPreference].self, from: $0) }
+        // Older saved category files may still contain the retired SMB filter.
+        let current = saved?.filter { $0.id != "smb" } ?? []
+        categories = current.isEmpty ? Self.defaults : current
     }
 
     var visibleFilters: [LibraryFilter] {
@@ -1940,7 +2180,6 @@ enum LibraryFilter: Hashable, Identifiable, CaseIterable {
     case recentlyAdded
     case favorites
     case continueWatching
-    case smb
     case mediaServers
     case traktWatchlist
     case traktTrending
@@ -1955,7 +2194,6 @@ enum LibraryFilter: Hashable, Identifiable, CaseIterable {
         case .recentlyAdded:      return "recent"
         case .favorites:          return "fav"
         case .continueWatching:   return "continue"
-        case .smb:                return "smb"
         case .mediaServers:       return "media-servers"
         case .traktWatchlist:     return "trakt-watchlist"
         case .traktTrending:      return "trakt-trending"
@@ -1968,7 +2206,6 @@ enum LibraryFilter: Hashable, Identifiable, CaseIterable {
         case "recent": self = .recentlyAdded
         case "fav": self = .favorites
         case "continue": self = .continueWatching
-        case "smb": self = .smb
         case "media-servers": self = .mediaServers
         default: return nil
         }
@@ -1979,7 +2216,6 @@ enum LibraryFilter: Hashable, Identifiable, CaseIterable {
         case .recentlyAdded:     return "Recently Added"
         case .favorites:         return "Favorites"
         case .continueWatching:  return "Continue Watching"
-        case .smb:               return "Network (SMB)"
         case .mediaServers:      return "Media Servers"
         case .traktWatchlist:    return "Trakt Watchlist"
         case .traktTrending:     return "Trakt Trending"

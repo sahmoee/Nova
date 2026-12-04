@@ -56,11 +56,11 @@ struct DiscoverView: View {
         }
     }
 
-    enum DiscoverRoute: Hashable { case newAndHot, liveTV, sports, anime, smartSearch }
+    enum DiscoverRoute: Hashable { case newAndHot, liveTV, sports, anime }
 
     private var browseMenu: some View {
         Menu {
-            Button { path.append(DiscoverRoute.smartSearch) } label: {
+            Button { nav.selection = .ai } label: {
                 Label("Smart Search", systemImage: "sparkles")
             }
             Button { path.append(DiscoverRoute.newAndHot) } label: {
@@ -112,11 +112,10 @@ struct DiscoverView: View {
                         .font(.subheadline)
                         .foregroundStyle(Theme.Colors.textSecondary)
                     #else
-                    NovaGradientPageHeader(title: "Browse",
-                                           subtitle: "Search movies, shows, live channels, and your connected catalogs",
-                                           systemImage: "magnifyingglass")
-                        .padding(.horizontal, -Theme.Spacing.edge)
-                        .padding(.top, -Theme.Spacing.edge)
+                    CinematicPageHeader(title: "Search",
+                                        subtitle: "Find movies, shows, live channels, and connected catalogs.",
+                                        systemImage: "magnifyingglass")
+                        .padding(.top, Theme.Spacing.sm)
                     #endif
 
                     searchField
@@ -168,7 +167,6 @@ struct DiscoverView: View {
                 case .liveTV: LiveTVView()
                 case .sports: SportsProvidersView()
                 case .anime: AnimeView()
-                case .smartSearch: AIView(path: $nav.aiPath)
                 }
             }
             .alert("AI Search", isPresented: .constant(aiError != nil)) {
@@ -204,7 +202,7 @@ struct DiscoverView: View {
                 .font(.appFont(24))
                 .foregroundStyle(Theme.Colors.textSecondary)
             TextField("Search movies and shows", text: $query, prompt:
-                PlatformCapabilities.platform == .mac ? Text("") : nil)
+                PlatformCapabilities.platform == .mac ? Text("") : Text("Search movies and shows").foregroundStyle(Theme.Colors.textSecondary))
                 .textFieldStyle(.plain)
                 .font(.appFont(26))
                 #if os(macOS)
@@ -266,7 +264,7 @@ struct DiscoverView: View {
             .disabled(aiSearching || query.trimmingCharacters(in: .whitespaces).count < 2)
         }
         .padding(Theme.Spacing.md)
-        .background(.ultraThinMaterial,
+        .background(Theme.Colors.cardGradient,
                     in: RoundedRectangle(cornerRadius: Theme.Radius.largeCard, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: Theme.Radius.largeCard, style: .continuous)

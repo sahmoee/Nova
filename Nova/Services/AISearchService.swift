@@ -355,6 +355,38 @@ final class AISearchService: ObservableObject {
         return await resolve(titles, limit: limit)
     }
 
+    /// Builds one collection, keeping provider watch order and bounding catalog fan-out.
+    func buildCollection(for text: String) async throws -> (name: String, items: [CatalogItem], suggestedCount: Int) {
+        let request = NovaCollectionBuildRequest(query: text)
+        let titles = try await fetchTitles(request.providerPrompt)
+        let wanted = Array(titles.prefix(NovaCollectionBuildRequest.titleLimit))
+        var ordered: [CatalogItem] = []
+        var seen = Set<String>()
+        for start in stride(from: 0, to: wanted.count, by: 6) {
+            try Task.checkCancellation()
+            let batch = Array(wanted[start..<min(start + 6, wanted.count)])
+            let resolved = await withTaskGroup(of: (Int, CatalogItem?).self) { group in
+                for (offset, title) in batch.enumerated() {
+                    group.addTask { [tmdb] in
+                        let (search, _) = NovaCollectionBuildRequest.titleAndYear(title)
+                        let candidates: [CatalogItem]
+                        switch request.kind {
+                        case .movie: candidates = (try? await tmdb.searchMovies(search)) ?? []
+                        case .series: candidates = (try? await tmdb.searchShows(search)) ?? []
+                        default: candidates = (try? await tmdb.search(search)) ?? []
+                        }
+                        return (offset, request.match(title, in: candidates))
+                    }
+                }
+                var matches: [(Int, CatalogItem)] = []
+                for await (offset, item) in group { if let item { matches.append((offset, item)) } }
+                return matches.sorted { $0.0 < $1.0 }.map(\.1)
+            }
+            ordered.append(contentsOf: resolved.filter { seen.insert($0.id).inserted })
+        }
+        return (request.name, ordered, titles.count)
+    }
+
     /// Builds several named collection previews in one request. The Worker keeps
     /// the legacy flattened `titles` field, making the contract additive.
     func buildCollections(for prompt: String, count: Int) async throws -> [CollectionSuggestion] {

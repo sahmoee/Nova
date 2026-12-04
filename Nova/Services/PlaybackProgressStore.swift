@@ -9,6 +9,10 @@
 
 import Foundation
 import CloudKit
+import SwiftUI
+import CoreImage
+import ImageIO
+import CryptoKit
 
 @MainActor
 final class PlaybackProgressStore: ObservableObject {
@@ -210,14 +214,12 @@ final class PlaybackProgressStore: ObservableObject {
     /// five seconds re-encoded it, pushed it to iCloud and re-rendered every library
     /// observer mid-playback; periodic saves now coalesce to one write per interval
     /// while explicit saves stay exact.
-    func save(position: TimeInterval, duration: TimeInterval?, for item: MediaItem, periodic: Bool) {
-        guard periodic else {
-            save(position: position, duration: duration, for: item)
-            return
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        if let last = lastWriteUptime[item.contentKey], now - last < Self.periodicWriteInterval { return }
-        write(position: position, duration: duration, for: item, immediate: false)
+    func save(position: TimeInterval, duration: TimeInterval?, for item: MediaItem, periodic: Bool,
+              captureStill: ((MediaItem) -> Void)? = nil) {
+        if periodic, let last = lastWriteUptime[item.contentKey],
+           ProcessInfo.processInfo.systemUptime - last < Self.periodicWriteInterval { return }
+        write(position: position, duration: duration, for: item, immediate: !periodic,
+              captureStill: captureStill)
     }
 
     /// Records the exact current position for the matching persisted library item.
@@ -227,7 +229,8 @@ final class PlaybackProgressStore: ObservableObject {
         write(position: position, duration: duration, for: item, immediate: true)
     }
 
-    private func write(position: TimeInterval, duration: TimeInterval?, for item: MediaItem, immediate: Bool) {
+    private func write(position: TimeInterval, duration: TimeInterval?, for item: MediaItem, immediate: Bool,
+                       captureStill: ((MediaItem) -> Void)? = nil) {
         guard item.sourceType != .liveTV, position.isFinite, position >= 0 else { return }
         lastWriteUptime[item.contentKey] = ProcessInfo.processInfo.systemUptime
 
@@ -256,6 +259,12 @@ final class PlaybackProgressStore: ObservableObject {
         persisted.lastPlayedPosition = position
         persisted.lastPlayedDate = Date()
         library.updateProgress(persisted, immediate: immediate)
+        // LibraryStore restores its durable copy on a write error. Only use a frame
+        // once the exact checkpoint is present after its normal persistence path.
+        if let captureStill, let saved = library.item(id: persisted.id), saved.hasResumePoint,
+           saved.lastPlayedPosition == position, saved.lastPlayedDate == persisted.lastPlayedDate {
+            captureStill(saved)
+        }
     }
 
     /// Backward-compatible UUID API for non-player callers.
@@ -294,5 +303,175 @@ final class PlaybackProgressStore: ObservableObject {
     private func persistedItem(matching item: MediaItem) -> MediaItem? {
         library.item(id: item.id)
             ?? library.items.first(where: { $0.contentKey == item.contentKey })
+    }
+}
+
+// MARK: - Device-local Continue Watching stills
+
+/// Uses the persisted item's episode identity and revision, never a source URL or
+/// a stale guess. The path is opaque and images never travel with cloud records.
+struct ResumeStillKey: Hashable, Sendable {
+    let fileID: String
+    let position: TimeInterval
+    let revision: TimeInterval
+
+    init?(item: MediaItem, profileID: UUID) {
+        guard item.hasResumePoint, item.playbackURL.scheme != "nova-tracker",
+              item.playbackFreshness.isFinite, item.playbackFreshness > 0 else { return nil }
+        let identity = "\(profileID.uuidString)|\(item.id.uuidString)|\(item.contentKey)"
+        fileID = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        position = item.lastPlayedPosition
+        revision = item.playbackFreshness
+    }
+
+    func matches(frameTime: TimeInterval) -> Bool {
+        frameTime.isFinite && abs(position - frameTime) <= 0.75
+    }
+}
+
+/// AVFoundation owns the decoded frame. We retain it across the actor hop and
+/// only read it for a bounded, synchronous Core Image encode on the cache actor.
+struct ResumeStillFrame: @unchecked Sendable {
+    let pixels: CVPixelBuffer
+    let transform: CGAffineTransform
+}
+
+actor ResumeStillCache {
+    static let shared = ResumeStillCache()
+    static let changed = Notification.Name("Nova.ResumeStillCache.Changed")
+
+    private struct Record: Codable {
+        let position: TimeInterval
+        let revision: TimeInterval
+        let jpeg: Data
+    }
+
+    private static let maxRecordBytes = 320_000
+    private let maxCount = 48
+    private let lifetime: TimeInterval = 30 * 24 * 60 * 60
+    private lazy var imageContext = CIContext(options: [.cacheIntermediates: false])
+    private let root: URL?
+
+    init(directory: URL? = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
+        .first?.appendingPathComponent("NovaResumeStills-v1", isDirectory: true)) {
+        root = directory
+    }
+
+    func image(for key: ResumeStillKey) -> CGImage? {
+        guard let record = record(at: url(for: key)), record.position == key.position,
+              record.revision == key.revision,
+              let src = CGImageSourceCreateWithData(record.jpeg as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
+    }
+
+    func store(_ frame: ResumeStillFrame, for key: ResumeStillKey) -> Bool {
+        guard let root, let url = url(for: key) else { return false }
+        if let existing = record(at: url), existing.revision >= key.revision {
+            return existing.revision == key.revision && existing.position == key.position
+        }
+
+        let source = CIImage(cvPixelBuffer: frame.pixels).transformed(by: frame.transform)
+        let extent = source.extent
+        let side = max(extent.width, extent.height)
+        guard side.isFinite, side > 0, extent.width > 0, extent.height > 0,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
+        let scale = min(1, 768 / side)
+        let resized = source
+            .transformed(by: .init(translationX: -extent.minX, y: -extent.minY))
+            .transformed(by: .init(scaleX: scale, y: scale))
+        let compression = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+        guard let jpeg = imageContext.jpegRepresentation(of: resized, colorSpace: colorSpace,
+                                                           options: [compression: 0.72]),
+              jpeg.count <= Self.maxRecordBytes - 2048 else { return false }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        guard let blob = try? encoder.encode(Record(position: key.position, revision: key.revision, jpeg: jpeg)),
+              blob.count <= Self.maxRecordBytes else { return false }
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            #if os(iOS) || os(tvOS)
+            try blob.write(to: url, options: [.atomic, .completeFileProtection])
+            #else
+            try blob.write(to: url, options: .atomic)
+            #endif
+            trim(root)
+            return true
+        } catch { return false }
+    }
+
+    private func url(for key: ResumeStillKey) -> URL? {
+        root?.appendingPathComponent(key.fileID).appendingPathExtension("still")
+    }
+
+    private func record(at url: URL?) -> Record? {
+        guard let url, let info = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let n = info.fileSize, n > 0, n <= Self.maxRecordBytes,
+              let modified = info.contentModificationDate, Date().timeIntervalSince(modified) <= lifetime,
+              let blob = try? Data(contentsOf: url), blob.count <= Self.maxRecordBytes else { return nil }
+        return try? PropertyListDecoder().decode(Record.self, from: blob)
+    }
+
+    private func trim(_ root: URL) {
+        let fields: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: root,
+                              includingPropertiesForKeys: Array(fields), options: .skipsHiddenFiles)) ?? []
+        let snapshots = files.compactMap { url -> (URL, Date)? in
+            guard url.pathExtension == "still", let info = try? url.resourceValues(forKeys: fields),
+                  info.isRegularFile == true, let date = info.contentModificationDate else { return nil }
+            return (url, date)
+        }.sorted { $0.1 > $1.1 }
+        let now = Date()
+        for (index, entry) in snapshots.enumerated()
+        where index >= maxCount || now.timeIntervalSince(entry.1) > lifetime {
+            try? FileManager.default.removeItem(at: entry.0)
+        }
+    }
+}
+
+/// Only a verified local frame can replace the ordinary episode/title artwork.
+/// The caller controls the artwork's dimensions; the still never changes layout.
+struct ResumeStillView<Fallback: View>: View {
+    let item: MediaItem
+    @ViewBuilder var fallback: () -> Fallback
+
+    @ObservedObject private var profiles = ViewingProfileStore.shared
+    @State private var loaded: (key: ResumeStillKey, image: CGImage)?
+    @State private var refresh = 0
+
+    private var key: ResumeStillKey? {
+        guard !profiles.spoilerSafeEpisodes || item.episode == nil else { return nil }
+        return ResumeStillKey(item: item, profileID: profiles.activeProfileID)
+    }
+
+    private struct Request: Hashable {
+        var key: ResumeStillKey?
+        var refresh: Int
+    }
+
+    var body: some View {
+        let currentKey = key
+        Group {
+            if let loaded, loaded.key == currentKey {
+                GeometryReader { geometry in
+                    Image(decorative: loaded.image, scale: 1)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
+                }
+            } else {
+                fallback()
+            }
+        }
+        .task(id: Request(key: currentKey, refresh: refresh)) {
+            guard let currentKey else { loaded = nil; return }
+            let result = await ResumeStillCache.shared.image(for: currentKey)
+            guard !Task.isCancelled, currentKey == key else { return }
+            loaded = result.map { (currentKey, $0) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ResumeStillCache.changed)) { event in
+            guard let changed = event.object as? ResumeStillKey, changed == key else { return }
+            refresh &+= 1
+        }
     }
 }

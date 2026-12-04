@@ -343,6 +343,25 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// Save ordered catalog items through the durable library path, without
+    /// replacing a known media source or watch history with catalog metadata.
+    func saveBuiltCollection(name: String, items proposed: [MediaItem]) -> MediaCollection? {
+        let trimmed = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+        let keys = LibraryMutationPolicy.unique(proposed.map(\.contentKey))
+        guard !trimmed.isEmpty, !keys.isEmpty else { return nil }
+        func numbered(_ suffix: Int) -> String { suffix == 1 ? trimmed : "\(trimmed) (\(suffix))" }
+        var suffix = 1
+        while let existing = collections.first(where: { $0.name.caseInsensitiveCompare(numbered(suffix)) == .orderedSame }) {
+            if existing.contentKeys == keys { return existing }
+            suffix += 1
+        }
+        let collection = MediaCollection(name: numbered(suffix), contentKeys: keys)
+        let known = Set(items.map(\.contentKey))
+        let candidate = LibraryMutationPolicy.adding(proposed.filter { !known.contains($0.contentKey) }, to: items)
+        guard Set(keys).isSubset(of: Set(candidate.map(\.contentKey))) else { return nil }
+        return commitLibraryChange(candidate, collections: collections + [collection], queue: queueIDs) ? collection : nil
+    }
+
     /// Creates a new empty collection and returns it.
     @discardableResult
     func createCollection(name: String, systemImage: String = "rectangle.stack") -> MediaCollection? {
@@ -533,6 +552,8 @@ final class LibraryStore: ObservableObject {
             copy.sourceType = .addon
             copy.posterURL = nil
             copy.backdropURL = nil
+            // Artwork overrides are device-local, like the artwork URLs themselves.
+            copy.editedFields = nil
             copy.metadata = MediaMetadata(year: item.metadata.year)
             copy.subtitles = []
             copy.alternateSources = []
@@ -1251,8 +1272,8 @@ extension LibraryStore {
                 merged.lastPlayedDate = other.lastPlayedDate ?? merged.lastPlayedDate
             }
             if merged.duration == nil { merged.duration = other.duration }
-            if merged.posterURL == nil { merged.posterURL = other.posterURL }
-            if merged.backdropURL == nil { merged.backdropURL = other.backdropURL }
+            if merged.posterURL == nil, merged.editedFields?.contains(.poster) != true { merged.posterURL = other.posterURL }
+            if merged.backdropURL == nil, merged.editedFields?.contains(.backdrop) != true { merged.backdropURL = other.backdropURL }
             merged.addedDate = min(merged.addedDate, other.addedDate)
         }
         let removeIDs = Set(group.items.filter { $0.id != survivor.id }.map(\.id))

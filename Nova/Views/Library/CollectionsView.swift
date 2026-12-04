@@ -12,6 +12,9 @@ import SwiftUI
 struct CollectionsView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var env: AppEnvironment
+    @EnvironmentObject private var nav: NavigationCoordinator
+    @Environment(\.dismiss) private var dismiss
+    var presentedFromAI = false
     @State private var showingNewCollection = false
     @State private var selectedItem: MediaItem?
     @State private var editing = false
@@ -27,6 +30,11 @@ struct CollectionsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     header
+                    Button("Build Collection with AI", systemImage: "sparkles") {
+                        if presentedFromAI { dismiss() }
+                        nav.openAI(.buildCollection)
+                    }
+                    .buttonStyle(NovaChipButtonStyle(providesSurface: true))
 
                     if library.collections.isEmpty {
                         emptyState

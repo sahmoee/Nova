@@ -9,6 +9,8 @@
 
 import SwiftUI
 #if os(iOS)
+import UIKit
+import UserNotifications
 import UniformTypeIdentifiers
 import ZIPFoundation
 #endif
@@ -274,7 +276,9 @@ struct AccountsView: View {
     }
 }
 
-private struct NovaTrackerDashboardView: View {
+struct NovaTrackerDashboardView: View {
+    var isTabRoot = false
+    @EnvironmentObject private var nav: NavigationCoordinator
     @EnvironmentObject private var env: AppEnvironment
     @State private var stats: NovaTrackerStats?
     @State private var syncHealth: NovaTrackerSyncHealth?
@@ -297,7 +301,18 @@ private struct NovaTrackerDashboardView: View {
     #endif
 
     var body: some View {
-        SettingsScreen(title: "Nova Tracker") {
+        SettingsScreen(title: dashboardTitle) {
+            #if os(tvOS)
+            if isTabRoot {
+                Text("Nova Tracker")
+                    .font(Theme.Font.sectionTitle())
+                    .foregroundStyle(Theme.Colors.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            #endif
+            if isTabRoot {
+                SettingsGroup(header: "Watch & Plan", rows: planningRows)
+            }
             SettingsGroup(header: "Overview", footer: "Synced privately across your Nova devices.", rows: [AnyView(overview)])
             SettingsGroup(header: "Sync", footer: "Pending edits stay on this device until Tracker acknowledges them.", rows: [AnyView(syncStatus), AnyView(syncRetry)])
             SettingsGroup(header: "Tracker Tools", footer: "History is paged; Nova never treats the first page as your complete watch record.", rows: [
@@ -306,7 +321,7 @@ private struct NovaTrackerDashboardView: View {
                                 title: "Next Up", detail: "One aired episode per series", showsChevron: true)
                 }.buttonStyle(.plain)),
                 AnyView(NavigationLink { NovaTrackerAvailabilityView() } label: {
-                    SettingsRow(icon: "checkmark.tv", color: Theme.Colors.iconSilver,
+                    SettingsRow(icon: "checkmark.circle", color: Theme.Colors.iconSilver,
                                 title: "Watchlist Sources", detail: "Filter by known local availability", showsChevron: true)
                 }.buttonStyle(.plain)),
                 AnyView(NavigationLink { NovaTrackerRatingsView() } label: {
@@ -333,6 +348,7 @@ private struct NovaTrackerDashboardView: View {
             SettingsGroup(header: "Portable Backup", footer: "Export and merge backups on iPhone or iPad.", rows: [AnyView(backupButton)])
             #endif
         }
+        .navigationDestination(for: PlanRoute.self, destination: planDestination)
         .task { await reload() }
         #if os(iOS)
         // Pull-to-refresh needs a drag gesture the Siri Remote doesn't have.
@@ -384,6 +400,58 @@ private struct NovaTrackerDashboardView: View {
         #endif
     }
 
+    private var dashboardTitle: String {
+        #if os(tvOS)
+        if isTabRoot { return "" }
+        #endif
+        return "Nova Tracker"
+    }
+
+    private enum PlanRoute: Hashable {
+        case watchlist, calendar
+        #if os(iOS)
+        case reminders
+        #endif
+    }
+
+    @ViewBuilder private func planDestination(_ route: PlanRoute) -> some View {
+        switch route {
+        case .watchlist: TrackerWatchlistView()
+        case .calendar: AiringCalendarView()
+        #if os(iOS)
+        case .reminders: TrackerRemindersView()
+        #endif
+        }
+    }
+
+    private var planningRows: [AnyView] {
+        var rows: [AnyView] = [
+            AnyView(Button { nav.handle(.tab(.discover)) } label: {
+                SettingsRow(icon: "plus.circle", color: Theme.Colors.iconRed,
+                            title: "Find a Title", detail: "Search movies and shows",
+                            showsChevron: true)
+            }.buttonStyle(.plain)),
+            AnyView(NavigationLink(value: PlanRoute.watchlist) {
+                SettingsRow(icon: "bookmark", color: Theme.Colors.iconSilver,
+                            title: "Watchlist", detail: "Edit status and ratings",
+                            showsChevron: true)
+            }.buttonStyle(.plain)),
+            AnyView(NavigationLink(value: PlanRoute.calendar) {
+                SettingsRow(icon: "calendar", color: Theme.Colors.iconSilver,
+                            title: "Release Calendar", detail: "Episodes and upcoming watchlist movies",
+                            showsChevron: true)
+            }.buttonStyle(.plain))
+        ]
+        #if os(iOS)
+        rows.append(AnyView(NavigationLink(value: PlanRoute.reminders) {
+            SettingsRow(icon: "bell", color: Theme.Colors.iconSilver,
+                        title: "Reminders", detail: "Set or edit alerts",
+                        showsChevron: true)
+        }.buttonStyle(.plain)))
+        #endif
+        return rows
+    }
+
     private var overview: some View {
         Group {
             if let stats {
@@ -399,8 +467,11 @@ private struct NovaTrackerDashboardView: View {
                 }
                 .padding(.vertical, 8)
             } else {
-                HStack { ProgressView(); Text(loading ? "Connecting…" : "Tracker unavailable") }
-                    .foregroundStyle(Theme.Colors.textSecondary)
+                HStack {
+                    if loading { ProgressView() }
+                    Text(loading ? "Connecting…" : "Tracker unavailable")
+                }
+                .foregroundStyle(Theme.Colors.textSecondary)
             }
         }
         .padding(.horizontal, SettingsMetrics.rowSpacing)
@@ -596,6 +667,220 @@ private struct NovaTrackerDashboardView: View {
         return "checkmark.circle.fill"
     }
 }
+
+private struct TrackerWatchlistView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @State private var items: [CatalogItem] = []
+    @State private var loading = true
+
+    var body: some View {
+        List {
+            if loading && items.isEmpty {
+                ProgressView("Loading watchlist…")
+            } else if items.isEmpty {
+                Text("No titles loaded. Use Find a Movie or Show to add a title, or try reloading.")
+                    .foregroundStyle(Theme.Colors.textSecondary)
+            }
+            ForEach(items) { item in
+                NavigationLink { ContentDetailView(item: item) } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title)
+                        Text(item.isSeries ? "Show" : "Movie")
+                            .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+                    }
+                }
+            }
+            Button("Reload Watchlist") { Task { await load() } }
+                .disabled(loading)
+        }
+        .navigationTitle("Watchlist")
+        .task { await load() }
+        #if os(iOS)
+        .refreshable { await load() }
+        #endif
+    }
+
+    private func load() async {
+        loading = true
+        items = await env.trackers.watchlist()
+        loading = false
+    }
+}
+
+#if os(iOS)
+private struct TrackerRemindersView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    private static let prefix = "novaTracker.watchReminder."
+    private struct Reminder: Identifiable {
+        let id: String
+        let title: String
+        let date: Date
+    }
+
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
+    @State private var reminders: [Reminder] = []
+    @State private var draft: Reminder?
+    @State private var title = ""
+    @State private var date = Date()
+    @State private var showingEditor = false
+    @State private var saving = false
+    @State private var message: String?
+    @State private var permissionDenied = false
+    @State private var airTime = Date()
+    @State private var streamAlerts = true
+    @State private var airTimeSaving = false
+
+    var body: some View {
+        List {
+            Section {
+                Button("Add Reminder", systemImage: "plus") { edit(nil) }
+                if permissionDenied {
+                    Button("Open Notification Settings", systemImage: "gear") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
+                }
+                if reminders.isEmpty {
+                    Text("No upcoming watch reminders").foregroundStyle(Theme.Colors.textSecondary)
+                }
+                ForEach(reminders) { reminder in
+                    Button { edit(reminder) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(reminder.title)
+                            Text(reminder.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption).foregroundStyle(Theme.Colors.textSecondary)
+                        }
+                    }
+                }
+            } header: {
+                Text("Watch Reminders")
+            } footer: {
+                Text("Set a date and time for any movie or show. These one-time reminders are stored on this device.")
+            }
+            Section {
+                DatePicker("Air Date Alert Time", selection: $airTime, displayedComponents: .hourAndMinute)
+                Button(airTimeSaving ? "Saving…" : "Save Alert Time") {
+                    Task {
+                        airTimeSaving = true
+                        defer { airTimeSaving = false }
+                        let time = Calendar.current.dateComponents([.hour, .minute], from: airTime)
+                        await env.episodeNotifier.setAirDateMinute((time.hour ?? 9) * 60 + (time.minute ?? 0))
+                        ToastCenter.shared.show("Alert time saved", systemImage: "checkmark")
+                    }
+                }
+                .disabled(airTimeSaving)
+                Toggle("Notify When an Episode Is Streamable", isOn: $streamAlerts)
+                    .onChange(of: streamAlerts) { _, enabled in env.episodeNotifier.setStreamAlerts(enabled) }
+            } header: {
+                Text("Episode Alerts")
+            } footer: {
+                Text("Turn on air date alerts from a show’s details. Streamable alerts are separate and depend on sources Nova can verify.")
+            }
+        }
+        .navigationTitle("Reminders")
+        .task {
+            let minute = env.episodeNotifier.airDateMinute
+            airTime = Calendar.current.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: Date()) ?? Date()
+            streamAlerts = env.episodeNotifier.streamAlertsEnabled
+        }
+        .task(id: phase) { if phase == .active { await reload() } }
+        .sheet(isPresented: $showingEditor) {
+            NavigationStack {
+                Form {
+                    TextField("Movie or show title", text: $title)
+                    DatePicker("Notify me", selection: $date, in: Date()...,
+                               displayedComponents: [.date, .hourAndMinute])
+                    if let message {
+                        Text(message).foregroundStyle(.secondary).accessibilityAddTraits(.updatesFrequently)
+                    }
+                    if let draft {
+                        Button("Remove Reminder", role: .destructive) {
+                            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [draft.id])
+                            reminders.removeAll { $0.id == draft.id }
+                            showingEditor = false
+                        }
+                        .disabled(saving)
+                    }
+                }
+                .navigationTitle(draft == nil ? "Add Reminder" : "Edit Reminder")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { showingEditor = false }.disabled(saving)
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") { Task { await save() } }
+                            .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || saving)
+                    }
+                }
+            }
+            .interactiveDismissDisabled(saving)
+        }
+    }
+
+    private func edit(_ reminder: Reminder?) {
+        draft = reminder
+        title = reminder?.title ?? ""
+        date = max(reminder?.date ?? Date().addingTimeInterval(3_600), Date())
+        message = nil
+        showingEditor = true
+    }
+
+    private func reload() async {
+        let center = UNUserNotificationCenter.current()
+        permissionDenied = await center.notificationSettings().authorizationStatus == .denied
+        let requests = await center.pendingNotificationRequests()
+        reminders = requests.compactMap { request in
+            guard request.identifier.hasPrefix(Self.prefix),
+                  let trigger = request.trigger as? UNCalendarNotificationTrigger,
+                  let date = trigger.nextTriggerDate() else { return nil }
+            return Reminder(id: request.identifier, title: request.content.body, date: date)
+        }.sorted { $0.date < $1.date }
+    }
+
+    private func save() async {
+        guard !saving else { return }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, cleanTitle.count <= 200 else {
+            message = "Enter a title with 200 characters or fewer."; return
+        }
+        saving = true
+        defer { saving = false }
+        let center = UNUserNotificationCenter.current()
+        do {
+            if await center.notificationSettings().authorizationStatus == .notDetermined {
+                _ = try await center.requestAuthorization(options: [.alert, .sound])
+            }
+            let authorization = await center.notificationSettings().authorizationStatus
+            guard authorization == .authorized || authorization == .provisional || authorization == .ephemeral else {
+                permissionDenied = true
+                message = "Allow notifications in Settings to save this reminder."; return
+            }
+            if draft == nil {
+                let pending = await center.pendingNotificationRequests()
+                guard pending.count < 60 else {
+                    message = "Too many pending notifications. Remove a reminder before adding another."; return
+                }
+            }
+            let parts = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+            let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
+            guard let next = trigger.nextTriggerDate(), next > Date() else {
+                message = "Choose a future date and time."; return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = "Time to watch"
+            content.body = cleanTitle
+            content.sound = .default
+            let id = draft?.id ?? Self.prefix + UUID().uuidString
+            try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+            await reload()
+            showingEditor = false
+        } catch {
+            message = "Nova couldn’t save this reminder. Try again."
+        }
+    }
+}
+#endif
 
 private struct NovaTrackerRatingsView: View {
     @EnvironmentObject private var env: AppEnvironment
@@ -821,7 +1106,7 @@ private struct NovaTrackerContinueView: View {
     var body: some View {
         List {
             Section("Merged progress") {
-                Text("One position per stable title and episode. Library includes iCloud checkpoints already applied on this device; Tracker returns up to 200 recent positions. Tracker-only titles have no promised play source.")
+                Text("One most recently watched episode per show, and one position per movie. Library includes iCloud checkpoints already applied on this device; Tracker returns up to 200 recent positions. Tracker-only titles have no promised play source.")
                     .foregroundStyle(Theme.Colors.textSecondary)
                 if loading { ProgressView("Loading progress…") }
                 ForEach(items) { item in
@@ -853,7 +1138,7 @@ private struct NovaTrackerContinueView: View {
     private func load() async {
         var merged: [String: ContinueEntry] = [:]
         var choices: [String: (library: ContinueEntry, tracker: ContinueEntry)] = [:]
-        for local in env.library.items where local.hasResumePoint {
+        for local in env.library.items where local.hasResumePoint && !local.isHidden {
             let key = local.contentKey
             let percent = local.duration.flatMap { $0 > 0 ? Int(100 * local.lastPlayedPosition / $0) : nil } ?? 0
             merged[key] = ContinueEntry(id: key, title: local.seriesTitle ?? local.title,
@@ -881,10 +1166,15 @@ private struct NovaTrackerContinueView: View {
             } else { merged[key] = tracker }
         }
         conflicts = choices
-        items = merged.values.sorted {
-            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+        let ranked = merged.values.sorted {
+            let lhs = choices[$0.id].map { max($0.library.updatedAt, $0.tracker.updatedAt) } ?? $0.updatedAt
+            let rhs = choices[$1.id].map { max($0.library.updatedAt, $0.tracker.updatedAt) } ?? $1.updatedAt
+            if lhs != rhs { return lhs > rhs }
             return $0.id < $1.id
         }
+        items = ContinueWatchingPolicy.titleGroups(contentIDs: ranked.map { $0.catalog?.contentID },
+                                                   fallbackKeys: ranked.map(\.id))
+            .compactMap { $0.first.map { ranked[$0] } }
         loading = false
     }
 

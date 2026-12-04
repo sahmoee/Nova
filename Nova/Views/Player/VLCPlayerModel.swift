@@ -419,6 +419,16 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
         }
     }
 
+    func findPreferredExternalSubtitles() async {
+        guard !isLoadingExternalSubtitles else { return }
+        let revision = subtitleSelection.revision
+        await refreshExternalSubtitles()
+        guard !Task.isCancelled, isActive, subtitleSelection.revision == revision,
+              let preferred = settings?.subtitleLanguage,
+              let match = externalSubtitleTracks.first(where: { $0.matchesPreferredLanguage(preferred) }) else { return }
+        selectExternalSubtitle(match)
+    }
+
     func selectExternalSubtitle(_ track: SubtitleTrack) {
         cancelPendingSubtitleSelection()
         let request = subtitleSelection.begin(track.id)

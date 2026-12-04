@@ -131,6 +131,19 @@ enum WidgetRefresher { static func reload() {} }
         refreshedAlternate.playbackURL = URL(string: "https://fixture.invalid/new")!
         var freshWithAlternate = fresh; freshWithAlternate.alternateSources = [LibraryMutationPolicy.location(refreshedAlternate)]
         check(LibraryMutationPolicy.merged(freshWithAlternate, preserving: original).alternateSources.first?.playbackURL == refreshedAlternate.playbackURL, "Refreshed alternate wins over expired URL")
+        var edited = original
+        edited.title = "My title"
+        edited.posterURL = nil
+        edited.subtitles = []
+        edited.editedFields = [.title, .poster, .subtitles]
+        var refreshed = fresh
+        refreshed.posterURL = URL(string: "https://fixture.invalid/poster")
+        refreshed.subtitles = [SubtitleTrack(language: "en", languageDisplay: "English", source: "Fixture")]
+        let preservedEdits = LibraryMutationPolicy.merged(refreshed, preserving: edited, refreshingSource: true)
+        check(preservedEdits.title == edited.title && preservedEdits.posterURL == nil && preservedEdits.subtitles.isEmpty,
+              "Source refresh retains explicit edits and removals")
+        let reopenedEditedItem = try! JSONDecoder().decode(MediaItem.self, from: JSONEncoder().encode(preservedEdits))
+        check(reopenedEditedItem.editedFields == edited.editedFields, "Explicit edits survive library encoding")
         let a = item("A", tmdb: 1), b = item("B", tmdb: 2)
         check(LibraryMutationPolicy.adding([a,b,a], to: []).map(\.id) == [b.id,a.id], "Bulk import preserves single-add order and deduplicates")
         check(LibraryMutationPolicy.orderedValues(keys: [b.id,a.id,b.id,UUID()], values: [a,b], key: \.id).map(\.id) == [b.id,a.id], "Ordered projection skips missing and repeated IDs")
@@ -491,6 +504,56 @@ enum WidgetRefresher { static func reload() {} }
         var episodeTwo = item("Episode two")
         episodeTwo.contentID = series
         episodeTwo.episode = EpisodeRef(season: 1, number: 2)
+        // Home resume presentation uses real viewing recency, not episode
+        // numbering or the percentage of each individual checkpoint.
+        var laterActivity = episodeOne
+        laterActivity.contentID = ContentID(imdb: "tt0000603", type: .series)
+        laterActivity.lastPlayedDate = Date(timeIntervalSince1970: 500)
+        laterActivity.lastPlayedPosition = 100
+        laterActivity.duration = 1000
+        var olderActivity = episodeTwo
+        olderActivity.lastPlayedDate = Date(timeIntervalSince1970: 300)
+        olderActivity.lastPlayedPosition = 900
+        olderActivity.duration = 1000
+        var alias = episodeTwo
+        alias.contentID?.imdb = "tt0000603"
+        var trackerEcho = laterActivity
+        trackerEcho.id = UUID()
+        trackerEcho.contentID = ContentID(tmdb: 603, type: .series)
+        trackerEcho.playbackURL = URL(string: "nova-tracker://progress")!
+        trackerEcho.lastPlayedDate = Date(timeIntervalSince1970: 508)
+        trackerEcho.lastPlayedPosition = 10
+        trackerEcho.duration = 100
+        var sameTitleMovie = laterActivity
+        sameTitleMovie.id = UUID()
+        sameTitleMovie.episode = nil
+        sameTitleMovie.contentID = ContentID(imdb: "tt0000603", type: .movie)
+        let resumeRows = ContinueWatchingPolicy.preferredResumeRows(
+            [olderActivity, laterActivity, trackerEcho, sameTitleMovie], aliases: [alias]
+        ) { _ in nil }
+        check(resumeRows.map(\.id) == [laterActivity.id, sameTitleMovie.id],
+              "One latest episode per exact cross-provider title; the local echo still wins and a movie stays separate")
+        check(ContinueWatchingPolicy.preferredResumeRows([olderActivity, laterActivity, trackerEcho], aliases: [alias])
+            { $0 == trackerEcho.contentKey ? "tracker" : nil }.map(\.id) == [trackerEcho.id],
+              "A same-episode Tracker override does not promote an older episode")
+        trackerEcho.lastPlayedPosition = 25
+        check(ContinueWatchingPolicy.preferredResumeRows([olderActivity, laterActivity, trackerEcho], aliases: [alias])
+            { _ in nil }.map(\.id) == [trackerEcho.id],
+              "A meaningfully different newer Tracker checkpoint is not attributed to a local frame")
+        check(ContinueWatchingPolicy.titleGroups(contentIDs: [nil, nil]) == [[0], [1]],
+              "Unknown titles are not grouped by names or empty IDs")
+        alias.sourceType = .addon
+        alias.posterURL = URL(string: "https://image.example.test/reference-poster.jpg")
+        alias.backdropURL = URL(string: "https://image.example.test/reference-backdrop.jpg")
+        let withArt = ContinueWatchingPolicy.preferredResumeRows([olderActivity, laterActivity], aliases: [alias])
+            { _ in nil }
+        check(withArt.first?.posterURL == alias.posterURL && withArt.first?.backdropURL == alias.backdropURL
+              && withArt.first?.lastPlayedPosition == laterActivity.lastPlayedPosition,
+              "A missing latest episode poster borrows exact-identity catalog art without changing its checkpoint")
+        var intentionallyCleared = laterActivity
+        intentionallyCleared.editedFields = [.poster]
+        check(ContinueWatchingPolicy.preferredResumeRows([intentionallyCleared], aliases: [alias])
+              { _ in nil }.first?.posterURL == nil, "Explicitly cleared artwork stays cleared")
         let unresolvedID = UUID()
         queue.add(contentsOf: [episodeOne, episodeTwo, aLatest])
         queueDefaults.set(try Coders.encoder.encode([episodeOne.id, unresolvedID, episodeTwo.id, aLatest.id]), forKey: PrefKey.libraryQueue)
@@ -552,6 +615,59 @@ enum WidgetRefresher { static func reload() {} }
         replica.applyCloudLibraryRecords([header, memberA.tombstone, memberB])
         check(replica.collections.first?.contentKeys == [catalogB.contentKey], "Membership tombstones remove only their own item")
         check(replica.item(id: privateItem.id) != nil, "Cloud merges retain device-local sources")
+        do {
+            let request = NovaCollectionBuildRequest(query: "Build me a collection of Marvel movies in order")
+            check(request.name == "Marvel movies in order" && request.kind == .movie, "Builder extracts name and movie scope")
+            check(request.providerPrompt.contains("release order") && request.providerPrompt.contains("story order"), "Builder provides watch-order policy")
+            let older = CatalogItem(contentID: ContentID(tmdb: 801, type: .movie), title: "A: Film", year: 1990)
+            let newer = CatalogItem(contentID: ContentID(tmdb: 802, type: .movie), title: "A: Film", year: 2020)
+            let sameNameShow = CatalogItem(contentID: ContentID(tmdb: 803, type: .series), title: "A Film", year: 2020)
+            check(request.match("A Film", in: [older, newer]) == nil, "Ambiguous remakes aren't saved")
+            check(request.match("A Film (2020)", in: [older, newer, sameNameShow])?.id == newer.id, "Exact match respects year and media kind")
+            check(request.match("The A Film", in: [older, newer]) == nil, "Builder never accepts fuzzy title search results")
+            check(request.match("A Film", in: [sameNameShow, older, older])?.id == older.id, "Duplicate catalog responses do not create false ambiguity")
+
+            CloudSync.shared.values = [:]
+            let builderDirectory = root.appendingPathComponent("ai-builder")
+            let builder = LibraryStore(directory: builderDirectory, defaults: defaults)
+            builder.add(a)
+            let saved = builder.saveBuiltCollection(name: "Ordered", items: [b, a, b])!
+            check(saved.contentKeys == [b.contentKey, a.contentKey], "Builder saves provider order and removes duplicates")
+            check(builder.items(in: saved).map(\.contentKey) == saved.contentKeys, "Collection view consumes the saved order")
+            check(builder.saveBuiltCollection(name: "ordered", items: [b, a])?.id == saved.id, "Re-running a build reuses the same named collection")
+            check(builder.saveBuiltCollection(name: "Ordered", items: [a, b])?.name == "Ordered (2)", "A new order never overwrites an existing collection")
+            check(builder.saveBuiltCollection(name: "Empty", items: []) == nil && builder.collections.count == 2, "No empty AI collection can appear")
+            let reopened = LibraryStore(directory: builderDirectory, defaults: defaults)
+            check(reopened.collections.first?.contentKeys == [b.contentKey, a.contentKey], "Builder membership order survives reopening")
+            check(reopened.item(id: a.id)?.playbackURL == a.playbackURL, "Builder preserves existing player's source")
+        }
+        // A newer portable Tracker marker has no real URL or duration. It can
+        // win the Continue Watching display but should not erase local Resume.
+        var marqueeLocal = item("Visible Marquee Fixture", tmdb: 903)
+        marqueeLocal.playbackURL = URL(string: "https://media.example.invalid/movie.mp4")!
+        marqueeLocal.lastPlayedDate = Date(timeIntervalSince1970: 500)
+        marqueeLocal.duration = 100
+        marqueeLocal.lastPlayedPosition = 42
+        var trackerMarker = marqueeLocal
+        trackerMarker.id = UUID()
+        trackerMarker.playbackURL = URL(string: "nova-tracker://progress")!
+        trackerMarker.lastPlayedDate = Date(timeIntervalSince1970: 600)
+        trackerMarker.lastPlayedPosition = 72
+        var hiddenMarquee = marqueeLocal
+        hiddenMarquee.id = UUID()
+        hiddenMarquee.isHidden = true
+        hiddenMarquee.lastPlayedDate = Date(timeIntervalSince1970: 700)
+        let candidates = [trackerMarker, hiddenMarquee, marqueeLocal]
+        let chosen = PersonalizedHomeEngine.marqueeResume(items: candidates) { _ in false }
+        check(chosen?.id == marqueeLocal.id && chosen?.lastPlayedPosition == 42,
+              "Marquee retains a real local checkpoint despite newer hidden and Tracker rows")
+        check(PersonalizedHomeEngine.marqueeResume(items: candidates) { $0.id == marqueeLocal.id } == nil,
+              "Marquee never resurrects a dismissed resume candidate")
+        var unstartedMarquee = marqueeLocal
+        unstartedMarquee.id = UUID()
+        unstartedMarquee.lastPlayedPosition = 0
+        check(PersonalizedHomeEngine.marqueeFeatured(items: candidates + [unstartedMarquee])?.id == unstartedMarquee.id,
+              "Marquee fallback excludes hidden, in-progress, and non-playable entries")
         print("PASS: \(count) library reliability checks")
     }
     static func tryData(_ file: URL) -> Data? { try? Data(contentsOf: file) }

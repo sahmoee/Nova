@@ -48,6 +48,41 @@ final class StreamRankerTests: XCTestCase {
         let pick = StreamRanker.autoSelect([a, b], preferredQuality: nil, requireCached: true)
         XCTAssertNotNil(pick, "Should still pick a stream even if none are cached")
     }
+    func testAutomaticPlaybackDoesNotGuessEpisodeOrOpenRiskySource() {
+        let target = EpisodeRef(season: 1, number: 2, episodeTitle: nil)
+        func qualifies(_ title: String, filename: String? = nil, url: String = "https://test.invalid/video",
+                       cached: Bool = true, quality: StreamQuality = .fhd1080,
+                       isSeries: Bool = true, episode: EpisodeRef? = nil,
+                       preferences: StreamRanker.StreamPreferences = .init()) -> Bool {
+            let stream = StreamOption(addonName: "Fixture", rawTitle: title, url: URL(string: url),
+                                      behaviorHints: .init(filename: filename), quality: quality,
+                                      sizeBytes: 2 * 1_073_741_824, isCached: cached)
+            return StreamRanker.isAutomaticPlaybackCandidate(stream, isSeries: isSeries,
+                episode: episode ?? (isSeries ? target : nil), requireCached: true, preferences: preferences)
+        }
+        XCTAssertTrue(qualifies("Show.S01E02.1080p"))
+        XCTAssertTrue(qualifies("Show.1x02.1080p"))
+        XCTAssertTrue(qualifies("1080p", filename: "Show.S01E02.mp4"))
+        XCTAssertTrue(qualifies("Movie 2026", isSeries: false))
+        XCTAssertFalse(qualifies("Episode title without precise index"))
+        XCTAssertFalse(qualifies("Show.S01E03.1080p"))
+        XCTAssertFalse(qualifies("Show.S01E02E03.1080p"))
+        XCTAssertFalse(qualifies("Show.S01E02-03.1080p"))
+        XCTAssertFalse(qualifies("Show.S01E02-S01E03.1080p"))
+        XCTAssertFalse(qualifies("Show.S01E02.1080p", filename: "Show.S01E03.mkv"))
+        XCTAssertFalse(qualifies("Show.S01E02", isSeries: false))
+        XCTAssertFalse(qualifies("Show.S01E02", url: "magnet:?xt=fixture"))
+        XCTAssertFalse(qualifies("Show.S01E02", url: "http://test.invalid/video"))
+        XCTAssertFalse(qualifies("Show.S01E02", cached: false))
+        XCTAssertFalse(qualifies("Show.S01E02", quality: .cam))
+        XCTAssertFalse(qualifies("Show.S01E02", preferences: .init(maxSizeGB: 1)))
+        let rules = StreamRuleEngine(rules: [.init(name: "Hide fixture", pattern: "Show", effect: .hide)])
+        XCTAssertFalse(qualifies("Show.S01E02", preferences: .init(rules: rules)))
+        XCTAssertFalse(StreamRanker.isAutomaticPlaybackCandidate(
+            StreamOption(addonName: "Fixture", rawTitle: "Show.S01E02", url: URL(string: "https://test.invalid/v")),
+            isSeries: true, episode: nil, requireCached: false, preferences: .init()))
+    }
+
 }
 
 final class SubtitleConverterTests: XCTestCase {

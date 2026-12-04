@@ -26,5 +26,6 @@ final class AddonLinkTests: XCTestCase {
     func testNovaLinksStillParse() throws {
         XCTAssertEqual(DeepLink.parse(try XCTUnwrap(URL(string: "nova://movies"))), .tab(.movies))
         XCTAssertEqual(DeepLink.parse(try XCTUnwrap(URL(string: "nova://series"))), .tab(.series))
+        XCTAssertEqual(DeepLink.parse(try XCTUnwrap(URL(string: "nova://ai"))), .tab(.ai))
     }
 }

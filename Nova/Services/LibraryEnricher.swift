@@ -74,20 +74,23 @@ final class LibraryEnricher: ObservableObject {
         // Apply the changes onto the *current* library items (the library may
         // have changed while requests were in flight, e.g. playback progress),
         // then persist once via the batch API instead of once per item.
+        guard !Task.isCancelled else { return }
+        let originalTitles = Dictionary(items.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
         var titlesFixed = 0
         var imagesAdded = 0
         var updated: [MediaItem] = []
         for result in results {
             guard var item = env.library.item(id: result.id) else { continue }
             var changed = false
-            if let title = result.cleanedTitle, title != item.title {
+            if let title = result.cleanedTitle, title != item.title, item.title == originalTitles[item.id],
+               item.editedFields?.contains(.title) != true {
                 item.title = title
                 titlesFixed += 1
                 changed = true
             }
-            if item.posterURL == nil, let poster = result.posterURL {
+            if item.posterURL == nil, item.editedFields?.contains(.poster) != true, let poster = result.posterURL {
                 item.posterURL = poster
-                if item.backdropURL == nil { item.backdropURL = result.backdropURL ?? poster }
+                if item.backdropURL == nil, item.editedFields?.contains(.backdrop) != true { item.backdropURL = result.backdropURL ?? poster }
                 if item.contentID == nil { item.contentID = result.contentID }
                 imagesAdded += 1
                 changed = true
@@ -108,7 +111,7 @@ final class LibraryEnricher: ObservableObject {
         var result = ItemResult(id: item.id)
         var changed = false
 
-        if options.cleanTitles {
+        if options.cleanTitles, item.editedFields?.contains(.title) != true {
             let source = item.metadata.filename ?? item.title
             var cleaned = MetadataParser.cleanTitle(from: source)
             if options.useAI, let aiTitle = await aiCleanTitle(source) {
@@ -120,7 +123,7 @@ final class LibraryEnricher: ObservableObject {
             }
         }
 
-        if options.fetchImages, item.posterURL == nil {
+        if options.fetchImages, item.posterURL == nil, item.editedFields?.contains(.poster) != true {
             let query = item.seriesTitle ?? result.cleanedTitle ?? item.title
             if let match = try? await tmdb.search(query), let best = match.first, let poster = best.posterURL {
                 result.posterURL = poster

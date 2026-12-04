@@ -85,7 +85,7 @@ struct CinematicPageHeader<Trailing: View>: View {
                             .foregroundStyle(Theme.Colors.accent)
                     }
                     Text(title)
-                        .font(.appFont(Theme.isCompact ? 32 : 48, weight: .semibold, design: .serif))
+                        .font(.appFont(Theme.isCompact ? 32 : 48, weight: .semibold))
                         .screenTitleStyle()
                         .foregroundStyle(Theme.Colors.textPrimary)
                 }

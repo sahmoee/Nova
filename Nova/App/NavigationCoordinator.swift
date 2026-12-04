@@ -11,16 +11,13 @@ import SwiftUI
 import Combine
 
 enum AppTab: Hashable, CaseIterable {
-    case home, discover, movies, series, library, ai, settings
+    case home, discover, movies, series, library, tracker, ai, settings
 
-    /// Primary destinations shown in the Omni-style sidebar (tvOS, iPad, Mac). AI
-    /// remains an internal destination for older deep links and saved state, but is
-    /// entered through Search.
-    static let primaryTabs: [AppTab] = [.home, .discover, .movies, .series, .library, .settings]
+    /// Primary destinations for tvOS, iPad and Mac.
+    static let primaryTabs: [AppTab] = [.home, .discover, .movies, .series, .library, .tracker, .ai, .settings]
 
-    /// iPhone's tab bar keeps four destinations; Movies and Series are reached from
-    /// the Home filter chips instead.
-    static let phoneTabs: [AppTab] = [.home, .discover, .library, .settings]
+    /// Primary touch shortcuts; all destinations remain in the launcher.
+    static let phoneTabs: [AppTab] = [.home, .discover, .library, .tracker, .ai]
 
     /// Display name used by the tvOS menu and the iOS tab bar.
     var title: String {
@@ -29,8 +26,9 @@ enum AppTab: Hashable, CaseIterable {
         case .discover: return "Search"
         case .movies:   return "Movies"
         case .series:   return "Series"
-        case .ai:       return "Smart Search"
+        case .ai:       return "AI"
         case .library:  return "Library"
+        case .tracker:  return "Tracker"
         case .settings: return "Settings"
         }
     }
@@ -44,6 +42,7 @@ enum AppTab: Hashable, CaseIterable {
         case .series:   return "tv.fill"
         case .ai:       return "sparkles"
         case .library:  return "rectangle.stack.fill"
+        case .tracker:  return "checkmark.circle"
         case .settings: return "gearshape.fill"
         }
     }
@@ -57,6 +56,7 @@ final class NavigationCoordinator: ObservableObject {
     /// and opens the matching item's detail, then clears it.
     @Published var pendingSearchQuery: String?
     @Published var pendingContentKey: String?
+    @Published var pendingAITask: AISearchService.Capability?
     /// An addon manifest proposed by a stremio:// link, awaiting the user's OK.
     @Published var pendingAddonInstall: URL?
 
@@ -67,6 +67,7 @@ final class NavigationCoordinator: ObservableObject {
     @Published var seriesPath = NavigationPath()
     @Published var aiPath = NavigationPath()
     @Published var libraryPath = NavigationPath()
+    @Published var trackerPath = NavigationPath()
     @Published var settingsPath = NavigationPath()
 
     /// A binding that, when set to an already-selected tab, pops that tab to root.
@@ -92,6 +93,7 @@ final class NavigationCoordinator: ObservableObject {
         case .series:   seriesPath = NavigationPath()
         case .ai:       aiPath = NavigationPath()
         case .library:  libraryPath = NavigationPath()
+        case .tracker:  trackerPath = NavigationPath()
         case .settings: settingsPath = NavigationPath()
         }
     }
@@ -107,6 +109,7 @@ final class NavigationCoordinator: ObservableObject {
         case .series:   return seriesPath.isEmpty
         case .ai:       return aiPath.isEmpty
         case .library:  return libraryPath.isEmpty
+        case .tracker:  return trackerPath.isEmpty
         case .settings: return settingsPath.isEmpty
         }
     }
@@ -120,17 +123,23 @@ final class NavigationCoordinator: ObservableObject {
         case .series:   if !seriesPath.isEmpty { seriesPath.removeLast() }
         case .ai:       if !aiPath.isEmpty { aiPath.removeLast() }
         case .library:  if !libraryPath.isEmpty { libraryPath.removeLast() }
+        case .tracker:  if !trackerPath.isEmpty { trackerPath.removeLast() }
         case .settings: if !settingsPath.isEmpty { settingsPath.removeLast() }
         }
+    }
+
+    func openAI(_ task: AISearchService.Capability) {
+        pendingAITask = task
+        popToRoot(.ai)
+        selection = .ai
     }
 
     /// Routes a parsed deep link to the right place in the app.
     func handle(_ link: DeepLink) {
         switch link {
         case .tab(let tab):
-            let destination = tab == .ai ? AppTab.discover : tab
-            selection = destination
-            popToRoot(destination)
+            selection = tab
+            popToRoot(tab)
         case .search(let query):
             selection = .discover
             popToRoot(.discover)

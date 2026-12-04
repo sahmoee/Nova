@@ -36,6 +36,9 @@ struct MediaDetailView: View {
         .sheet(item: $bingeSeries) { series in
             BingeSettingsView(seriesTitle: series.value)
         }
+        .sheet(isPresented: $showMetadataEditor) {
+            NavigationStack { LibraryMetadataEditor(item: currentItem) }
+        }
         .sheet(isPresented: $showFixMatch) {
             FixMatchView(item: item)
                 .environmentObject(env)
@@ -50,7 +53,7 @@ struct MediaDetailView: View {
             Spacer(minLength: size.height * 0.30)
 
             VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                Text(item.title)
+                Text(currentItem.title)
                     .font(Theme.Font.screenTitle())
                     .screenTitleStyle()
                     .foregroundStyle(Theme.Colors.textPrimary)
@@ -117,6 +120,9 @@ struct MediaDetailView: View {
                             compactAction("Binge", systemImage: "slider.horizontal.3") {
                                 bingeSeries = SeriesWrapper(value: series)
                             }
+                        }
+                        compactAction("Edit Details", systemImage: "pencil") {
+                            showMetadataEditor = true
                         }
                         compactAction("Fix Match", systemImage: "wand.and.stars") {
                             showFixMatch = true
@@ -222,10 +228,10 @@ struct MediaDetailView: View {
         // Fetch the show's canonical poster/backdrop and adopt them if they differ from
         // what's stored (older items may hold an episode still instead of show art).
         guard let art = try? await env.tmdb.artwork(tmdbID: tmdb, isMovie: false) else { return }
-        var updated = it
+        guard var updated = library.item(id: it.id), updated.contentID == it.contentID else { return }
         var changed = false
-        if let poster = art.poster, updated.posterURL != poster { updated.posterURL = poster; changed = true }
-        if let backdrop = art.backdrop, updated.backdropURL != backdrop { updated.backdropURL = backdrop; changed = true }
+        if let poster = art.poster, updated.posterURL != poster, updated.editedFields?.contains(.poster) != true { updated.posterURL = poster; changed = true }
+        if let backdrop = art.backdrop, updated.backdropURL != backdrop, updated.editedFields?.contains(.backdrop) != true { updated.backdropURL = backdrop; changed = true }
         if changed { library.update(updated) }
     }
 
@@ -287,6 +293,7 @@ struct MediaDetailView: View {
 
     @State private var bingeSeries: SeriesWrapper?
     @State private var showFixMatch = false
+    @State private var showMetadataEditor = false
 
     // Re-read from store so favorite toggles reflect live.
     private var currentItem: MediaItem {
@@ -364,4 +371,224 @@ struct MediaDetailView: View {
 private struct SeriesWrapper: Identifiable, Equatable {
     let value: String
     var id: String { value }
+}
+
+
+/// Edits Nova's library metadata while retaining playback progress and source identity.
+struct LibraryMetadataEditor: View {
+    let item: MediaItem
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var env: AppEnvironment
+    @EnvironmentObject private var settings: SettingsStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var poster = ""
+    @State private var backdrop = ""
+    @State private var savedSubtitles: [SubtitleTrack] = []
+    @State private var foundSubtitles: [SubtitleTrack] = []
+    @State private var subtitleURL = ""
+    @State private var lookingUpSubtitles = false
+    @State private var lookingUpArtwork = false
+    @State private var artworkMatches: [CatalogItem] = []
+    @State private var original: MediaItem?
+    @State private var suggesting = false
+    @State private var message: String?
+
+    private var cleanTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                TextField("Title", text: $title)
+                Button("Suggest Title", systemImage: "sparkles") { Task { await suggestTitle() } }
+                    .disabled(suggesting || original == nil)
+                if suggesting { ProgressView("Finding a title…") }
+                TextField("Poster URL", text: $poster)
+                if !poster.isEmpty {
+                    Button("Remove Poster", systemImage: "trash") { poster = "" }
+                }
+                TextField("Backdrop URL", text: $backdrop)
+                if !backdrop.isEmpty {
+                    Button("Remove Backdrop", systemImage: "trash") { backdrop = "" }
+                }
+                if env.tmdb.hasKey {
+                    Button("Find Artwork", systemImage: "photo.on.rectangle") {
+                        Task { await findArtwork() }
+                    }
+                    .disabled(lookingUpArtwork || cleanTitle.isEmpty)
+                    if lookingUpArtwork { ProgressView("Searching for artwork…") }
+                    ForEach(artworkMatches) { match in
+                        Button("Use artwork from \(match.title)", systemImage: "photo") {
+                            if let url = match.posterURL { poster = url.absoluteString }
+                            if let url = match.backdropURL { backdrop = url.absoluteString }
+                            artworkMatches = []
+                        }
+                    }
+                }
+                subtitleActions
+                if let message { Text(message).foregroundStyle(Theme.Colors.textSecondary) }
+                Button("Save", systemImage: "checkmark") { save() }
+                    .disabled(cleanTitle.isEmpty || original == nil || suggesting)
+                Button("Cancel", role: .cancel) { dismiss() }
+            }
+            .padding(Theme.Spacing.edge)
+        }
+        .navigationTitle("Edit Details")
+        .onAppear {
+            guard original == nil else { return }
+            let item = library.item(id: item.id) ?? item
+            original = item
+            title = item.title
+            poster = item.posterURL?.absoluteString ?? ""
+            backdrop = item.backdropURL?.absoluteString ?? ""
+            savedSubtitles = item.subtitles
+        }
+    }
+
+    private var subtitleActions: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text("Subtitles").font(.headline)
+            ForEach(savedSubtitles.filter { !$0.isEmbedded }) { track in
+                Button("Remove \(track.languageDisplay) (\(track.source))", systemImage: "minus.circle") {
+                    savedSubtitles.removeAll { $0.id == track.id }
+                }
+            }
+            #if !os(tvOS)
+            TextField("Subtitle URL in the preferred language", text: $subtitleURL)
+            Button("Add Subtitle URL", systemImage: "plus") { addSubtitleURL() }
+                .disabled(subtitleURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #endif
+            if let contentID = item.contentID {
+                Button("Find Subtitles", systemImage: "magnifyingglass") {
+                    Task { await findSubtitles(for: contentID) }
+                }
+                .disabled(lookingUpSubtitles)
+            }
+            if lookingUpSubtitles { ProgressView("Searching subtitle add-ons…") }
+            ForEach(foundSubtitles.filter { track in
+                !savedSubtitles.contains { $0.id == track.id || ($0.url != nil && $0.url == track.url) }
+            }) { track in
+                Button("Add \(track.languageDisplay) (\(track.source))", systemImage: "plus.circle") {
+                    savedSubtitles.append(track)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func findArtwork() async {
+        guard !lookingUpArtwork else { return }
+        lookingUpArtwork = true
+        message = nil
+        artworkMatches = []
+        defer { lookingUpArtwork = false }
+        do {
+            let matches = try await env.tmdb.search(item.seriesTitle ?? cleanTitle)
+            artworkMatches = Array(matches.filter { $0.posterURL != nil || $0.backdropURL != nil }.prefix(5))
+            if artworkMatches.isEmpty { message = "No artwork matches found." }
+        } catch {
+            message = "Couldn't look up artwork."
+        }
+    }
+
+    private func addSubtitleURL() {
+        guard let url = webURL(subtitleURL) else {
+            message = "Enter a valid HTTP or HTTPS subtitle URL."
+            return
+        }
+        guard !savedSubtitles.contains(where: { $0.url == url }) else {
+            message = "This subtitle is already listed."
+            return
+        }
+        let language = settings.subtitleLanguage
+        savedSubtitles.append(SubtitleTrack(language: language, languageDisplay: LanguageNames.display(for: language),
+                                           url: url, source: "My Subtitles"))
+        subtitleURL = ""
+        message = nil
+    }
+
+    @MainActor
+    private func findSubtitles(for contentID: ContentID) async {
+        guard !lookingUpSubtitles else { return }
+        lookingUpSubtitles = true
+        message = nil
+        defer { lookingUpSubtitles = false }
+        foundSubtitles = await env.catalog.subtitles(for: contentID, episode: item.episode)
+        if foundSubtitles.isEmpty { message = "No subtitle provider returned a match." }
+    }
+
+    @MainActor
+    private func suggestTitle() async {
+        suggesting = true
+        message = nil
+        defer { suggesting = false }
+        let originalDraft = title
+        let source = item.metadata.filename ?? item.title
+        var candidate = MetadataParser.cleanTitle(from: source)
+        if !SafeMode.isOn && AISearchService.isConfigured {
+            let prompt = "Return only the clean movie or show title, without a year or release tags: \(source)"
+            if let result = try? await AISearchService.rawTitles(for: prompt).first {
+                candidate = result.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        guard title == originalDraft else { return }
+        guard !candidate.isEmpty else { message = "No title suggestion found."; return }
+        title = candidate
+    }
+
+    private func webURL(_ input: String, original: URL? = nil) -> URL? {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value == original?.absoluteString { return original }
+        guard let url = URL(string: value), let scheme = url.scheme?.lowercased(),
+              ["https", "http"].contains(scheme), url.host != nil,
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    private func save() {
+        guard let item = original else { return }
+        let newPoster = webURL(poster, original: item.posterURL)
+        let newBackdrop = webURL(backdrop, original: item.backdropURL)
+        guard poster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newPoster != nil,
+              backdrop.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newBackdrop != nil else {
+            message = "Enter a valid HTTP or HTTPS artwork URL."
+            return
+        }
+        guard var current = library.item(id: item.id) else {
+            message = "This item is no longer in the library."
+            return
+        }
+        var edited = current.editedFields ?? []
+        if cleanTitle != item.title {
+            current.title = cleanTitle
+            edited.insert(.title)
+        }
+        if poster != (item.posterURL?.absoluteString ?? "") {
+            current.posterURL = newPoster
+            edited.insert(.poster)
+        }
+        if backdrop != (item.backdropURL?.absoluteString ?? "") {
+            current.backdropURL = newBackdrop
+            edited.insert(.backdrop)
+        }
+        if savedSubtitles != item.subtitles {
+            let originalIDs = Set(item.subtitles.map(\.id))
+            let keptIDs = Set(savedSubtitles.map(\.id))
+            let removedIDs = originalIDs.subtracting(keptIDs)
+            current.subtitles.removeAll { removedIDs.contains($0.id) }
+            for track in savedSubtitles where !originalIDs.contains(track.id) {
+                if !current.subtitles.contains(where: { $0.id == track.id || ($0.url != nil && $0.url == track.url) }) {
+                    current.subtitles.append(track)
+                }
+            }
+            edited.insert(.subtitles)
+        }
+        current.editedFields = edited.isEmpty ? nil : edited
+        library.update(current)
+        guard library.item(id: item.id) == current else {
+            message = library.lastPersistenceError ?? "Couldn't save these changes."
+            return
+        }
+        dismiss()
+    }
 }

@@ -14,6 +14,7 @@ struct SubtitlePickerView: View {
     var isLoading: Bool = false
     var statusMessage: String? = nil
     var onRefresh: (() -> Void)? = nil
+    var onFindPreferred: (() -> Void)? = nil
     let onSelect: (SubtitleTrack?) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -27,6 +28,11 @@ struct SubtitlePickerView: View {
                     VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                         if let onRefresh {
                             refreshRow(action: onRefresh)
+                        }
+
+                        if let onFindPreferred {
+                            Button("Find Preferred Subtitles", systemImage: "sparkles", action: onFindPreferred)
+                                .disabled(isLoading)
                         }
 
                         row(title: "Off", subtitle: "Disable subtitles",

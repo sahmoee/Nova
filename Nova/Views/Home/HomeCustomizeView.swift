@@ -12,6 +12,7 @@ import SwiftUI
 
 struct HomeCustomizeView: View {
     @EnvironmentObject private var env: AppEnvironment
+    @EnvironmentObject private var nav: NavigationCoordinator
     @StateObject private var store = HomeShelfStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var showAdd = false
@@ -37,6 +38,12 @@ struct HomeCustomizeView: View {
                 Section {
                     Button { showAdd = true } label: {
                         Label("Add a Catalog", systemImage: "plus.circle.fill")
+                    }
+                    .listRowBackground(Theme.Colors.card)
+
+                    Button("Create Shelf with AI", systemImage: "sparkles") {
+                        dismiss()
+                        nav.openAI(.buildShelf)
                     }
                     .listRowBackground(Theme.Colors.card)
 
@@ -71,6 +78,12 @@ struct HomeCustomizeView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { EditButton() }
                 ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            #elseif os(macOS)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
             }
@@ -152,6 +165,19 @@ struct CatalogEditorView: View {
                     Toggle("Pin to Top Row", isOn: binding(\.isPinnedToTopRow, default: false))
                 } footer: {
                     Text("The first Top Row catalog supplies the titles featured in the Home hero.")
+                }
+                if case .aiShelf(let prompt) = shelf.kind {
+                    Section("AI Prompt") {
+                        TextField("Shelf prompt", text: Binding(
+                            get: {
+                                if case .aiShelf(let value) = store.shelves.first(where: { $0.id == shelfID })?.kind {
+                                    return value
+                                }
+                                return prompt
+                            },
+                            set: { value in store.update(shelfID) { $0.kind = .aiShelf(prompt: value) } }
+                        ))
+                    }
                 }
                 Section("Cards") {
                     Picker("Layout", selection: binding(\.layout, default: nil)) {

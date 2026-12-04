@@ -18,13 +18,18 @@ struct OmniHeroView: View {
     let previewItem: CatalogItem?
     let collapsed: Bool
     let height: CGFloat
+    var localItem: MediaItem? = nil
+    var safeHorizontalInset: CGFloat = 0
+    var isResuming = false
+    var onLocalPlay: ((MediaItem) -> Void)? = nil
+    var onLocalOpen: ((MediaItem) -> Void)? = nil
     var isActive: Bool = true
     var onPlay: (CatalogItem) -> Void
     var onOpen: (CatalogItem) -> Void
     /// Reports when focus enters or leaves the hero's buttons (tvOS).
     var onFocusChange: ((Bool) -> Void)? = nil
-    /// Reports the title currently shown, so iPhone/iPad can blur its art behind Home.
-    var onShownChange: ((CatalogItem?) -> Void)? = nil
+    /// Reports the visible hero artwork for the companion tint behind Home.
+    var onArtworkChange: ((URL?) -> Void)? = nil
 
     @EnvironmentObject private var env: AppEnvironment
     @EnvironmentObject private var library: LibraryStore
@@ -49,15 +54,26 @@ struct OmniHeroView: View {
     /// What the hero shows: the focused row title while collapsed, else the
     /// current featured title.
     private var shown: CatalogItem? { collapsed ? (previewItem ?? featured) : featured }
+    private var visibleLocal: MediaItem? { collapsed ? nil : localItem }
+    private var artworkURL: URL? {
+        if let item = visibleLocal { return item.backdropURL ?? item.posterURL }
+        return shown?.backdropURL ?? shown?.posterURL
+    }
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .bottomLeading) {
-                if let shown {
-                    backdrop(for: shown)
+                if let item = visibleLocal {
+                    backdrop(url: artworkURL, id: item.id.uuidString)
+                    localCopy(item)
+                        .frame(width: min(copyWidth, max(0, geometry.size.width - 2 * (OmniStyle.edge + safeHorizontalInset))), alignment: .leading)
+                        .padding(.horizontal, OmniStyle.edge + safeHorizontalInset)
+                        .padding(.bottom, bottomInset)
+                } else if let shown {
+                    backdrop(url: artworkURL, id: shown.id)
                     copy(for: shown)
-                        .frame(width: min(copyWidth, max(0, geometry.size.width - 2 * OmniStyle.edge)), alignment: .leading)
-                        .padding(.horizontal, OmniStyle.edge)
+                        .frame(width: min(copyWidth, max(0, geometry.size.width - 2 * (OmniStyle.edge + safeHorizontalInset))), alignment: .leading)
+                        .padding(.horizontal, OmniStyle.edge + safeHorizontalInset)
                         .padding(.bottom, collapsed ? 28 : bottomInset)
                 } else {
                     placeholder
@@ -65,18 +81,20 @@ struct OmniHeroView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .bottomLeading)
             .overlay(alignment: .bottomTrailing) {
-                if !collapsed && items.count > 1 { indicators }
+                if visibleLocal == nil && !collapsed && items.count > 1 { indicators }
             }
         }
         .frame(height: height)
         .frame(maxWidth: .infinity)
-        .clipped()
+        .clipShape(.rect(cornerRadius: PlatformCapabilities.platform == .appleTV ? 32 : 26))
         .animation(artworkMotionReduced ? nil : .easeInOut(duration: 0.35), value: shown?.id)
         .animation(artworkMotionReduced ? nil : .easeInOut(duration: 0.3), value: collapsed)
-        .task(id: shown?.id) { await loadLogo(for: shown) }
+        .task(id: visibleLocal == nil ? shown?.id : nil) {
+            if visibleLocal == nil { await loadLogo(for: shown) }
+        }
         .task(id: rotationKey) { await rotate() }
         .onChange(of: items.map(\.id)) { _, _ in index = 0 }
-        .onChange(of: shown?.id, initial: true) { _, _ in onShownChange?(shown) }
+        .onChange(of: artworkURL, initial: true) { _, url in onArtworkChange?(url) }
         .onChange(of: focusedAction) { old, new in
             if (old == nil) != (new == nil) { onFocusChange?(new != nil) }
         }
@@ -88,34 +106,92 @@ struct OmniHeroView: View {
 
     // MARK: Artwork
 
-    private func backdrop(for item: CatalogItem) -> some View {
+    private func backdrop(url: URL?, id: String) -> some View {
         ZStack {
             // Artwork must fill the proposed viewport without contributing its
             // intrinsic width to the hero or the overlaid screen toolbar.
             GeometryReader { geometry in
-                CachedAsyncImage(url: item.backdropURL ?? item.posterURL, maxPixel: 1920) { image in
+                CachedAsyncImage(url: url, maxPixel: 1920) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: {
                     Theme.Colors.backgroundElevated
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
-                .id(item.id)
+                .id(id)
                 .transition(.opacity)
             }
 
-            // Left and bottom scrims keep copy readable without tinting the art.
+            // Localized scrims protect status/menu controls and copy without dimming the whole frame.
+            LinearGradient(stops: [.init(color: .black.opacity(0.74), location: 0),
+                                   .init(color: .black.opacity(0.36), location: 0.12),
+                                   .init(color: .clear, location: 0.32)],
+                           startPoint: .top, endPoint: .bottom)
             LinearGradient(colors: [.black.opacity(0.85), .black.opacity(0.35), .clear],
                            startPoint: .leading, endPoint: .init(x: 0.7, y: 0.5))
             LinearGradient(stops: [.init(color: .clear, location: 0.35),
-                                   .init(color: .black.opacity(0.7), location: 0.8),
-                                   .init(color: .black, location: 1)],
+                                   .init(color: Theme.Colors.background.opacity(0.82), location: 0.80),
+                                   .init(color: Theme.Colors.background, location: 1)],
                            startPoint: .top, endPoint: .bottom)
         }
         .accessibilityHidden(true)
     }
 
     // MARK: Copy
+
+    private func localCopy(_ item: MediaItem) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(item.seriesTitle ?? item.title)
+                .font(.appFont(titleSize, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .minimumScaleFactor(0.75)
+                .accessibilityAddTraits(.isHeader)
+
+            if let subtitle = localSubtitle(item) {
+                Text(subtitle)
+                    .font(.appFont(metaSize, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 12) {
+                Button { onLocalPlay?(item) } label: {
+                    Label(isResuming ? "Resume" : "Play", systemImage: "play.fill")
+                        .font(.appFont(buttonSize, weight: .bold))
+                        .frame(maxWidth: PlatformCapabilities.platform == .iPhone ? .infinity : nil)
+                }
+                .buttonStyle(OmniHeroButtonStyle(prominent: true))
+                .focused($focusedAction, equals: .play)
+                .accessibilityLabel(isResuming ? "Resume \(item.seriesTitle ?? item.title)" : "Play \(item.seriesTitle ?? item.title)")
+
+                Button { onLocalOpen?(item) } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.appFont(buttonSize, weight: .bold))
+                }
+                .buttonStyle(OmniHeroButtonStyle(prominent: false))
+                .focused($focusedAction, equals: .info)
+                .accessibilityLabel("Title details")
+            }
+            .omniFocusSection()
+
+            if isResuming && item.duration != nil {
+                ProgressView(value: item.progressFraction)
+                    .progressViewStyle(.linear)
+                    .tint(.white)
+                    .frame(maxWidth: 400)
+                    .accessibilityLabel("Playback progress")
+            }
+        }
+    }
+
+    private func localSubtitle(_ item: MediaItem) -> String? {
+        if !isResuming { return item.subtitleLine.isEmpty ? nil : item.subtitleLine }
+        var parts: [String] = []
+        if let episode = item.episode { parts.append(episode.label) }
+        if let time = marqueeRemaining(item) { parts.append(time) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
 
     private func copy(for item: CatalogItem) -> some View {
         VStack(alignment: .leading, spacing: collapsed || PlatformCapabilities.platform == .mac ? 10 : 16) {
@@ -162,7 +238,7 @@ struct OmniHeroView: View {
 
     private func titleText(_ item: CatalogItem) -> some View {
         Text(item.title)
-            .font(.appFont(collapsed ? titleSize * 0.7 : titleSize, weight: .bold, design: .serif))
+            .font(.appFont(collapsed ? titleSize * 0.7 : titleSize, weight: .bold))
             .foregroundStyle(.white)
             .lineLimit(2)
             .minimumScaleFactor(0.7)
@@ -208,7 +284,7 @@ struct OmniHeroView: View {
                     .frame(width: i == index ? 22 : 8, height: 8)
             }
         }
-        .padding(.trailing, OmniStyle.edge)
+        .padding(.trailing, OmniStyle.edge + safeHorizontalInset)
         #if os(macOS)
         .padding(.bottom, 8)
         #else
@@ -219,12 +295,12 @@ struct OmniHeroView: View {
     }
 
     private var placeholder: some View {
-        LinearGradient(colors: [Theme.Colors.backgroundElevated, .black], startPoint: .top, endPoint: .bottom)
+        LinearGradient(colors: [Theme.Colors.card, Theme.Colors.background], startPoint: .top, endPoint: .bottom)
             .overlay(alignment: .bottomLeading) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Nova")
-                        .font(.appFont(titleSize, weight: .bold, design: .serif))
-                    Text("Add catalogs in Settings › Sources to fill Home.")
+                        .font(.appFont(titleSize, weight: .bold))
+                    Text("Open Library to find something to watch, or connect a source in Settings.")
                         .font(.appFont(metaSize))
                         .foregroundStyle(.white.opacity(0.7))
                 }
@@ -255,7 +331,7 @@ struct OmniHeroView: View {
     private var rotationKey: RotationKey {
         RotationKey(ids: items.map(\.id), index: index, profileID: profiles.activeProfileID,
                     canRotate: HomeArtworkMotionPolicy.rotates(system: reduceMotion, preferences: profiles.preferences)
-                        && isActive && !collapsed && !voiceOver
+                        && isActive && !collapsed && visibleLocal == nil && !voiceOver
                         && focusedAction == nil && scenePhase == .active)
     }
 
@@ -271,7 +347,7 @@ struct OmniHeroView: View {
 
     #if os(iOS)
     private func swipe(_ value: DragGesture.Value) {
-        guard items.count > 1 else { return }
+        guard visibleLocal == nil, items.count > 1 else { return }
         if value.translation.width < -40 { index = (index + 1) % items.count }
         else if value.translation.width > 40 { index = (index - 1 + items.count) % items.count }
     }
@@ -411,7 +487,8 @@ struct OmniContinueWatchingRow: View {
                         }
                     }
                     .padding(.horizontal, OmniStyle.edge)
-                    .padding(.vertical, 18)
+                    .padding(.top, 5)
+                    .padding(.bottom, 11)
                 }
                 .scrollClipDisabled()
                 .accessibilityIdentifier("home.continue-watching.rail")
@@ -422,24 +499,18 @@ struct OmniContinueWatchingRow: View {
     private func card(_ item: MediaItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .bottomLeading) {
-                CachedAsyncImage(url: item.backdropURL ?? item.posterURL, maxPixel: 960) { image in
-                    image.resizable().aspectRatio(contentMode: .fill)
-                } placeholder: {
-                    Theme.Colors.card.overlay {
-                        Image(systemName: item.isSeries ? "tv" : "film")
-                            .font(.system(size: width * 0.1, weight: .light))
-                            .foregroundStyle(.white.opacity(0.6))
-                    }
+                ResumeStillView(item: item) {
+                    artwork(for: item)
                 }
                 .frame(width: width, height: width * 9 / 16)
                 .clipped()
 
                 LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .center, endPoint: .bottom)
-                if item.hasResumePoint {
+                if item.hasResumePoint, item.duration != nil {
                     GeometryReader { geo in
                         Capsule().fill(.white.opacity(0.3))
                             .overlay(alignment: .leading) {
-                                Capsule().fill(AccentManager.fallback)
+                                Capsule().fill(Theme.Colors.progressFill)
                                     .frame(width: max(4, geo.size.width * item.progressFraction))
                             }
                     }
@@ -461,28 +532,36 @@ struct OmniContinueWatchingRow: View {
                         .foregroundStyle(.white.opacity(0.6))
                         .lineLimit(1)
                 }
-                Text(item.playbackURL.scheme == "nova-tracker" ? "Nova Tracker · choose a source" : "Library · may include iCloud")
-                    .font(.appFont(titleSize * 0.7))
-                    .foregroundStyle(.white.opacity(0.6))
+                if item.playbackURL.scheme == "nova-tracker" {
+                    Label("Find a source", systemImage: "magnifyingglass")
+                        .font(.appFont(titleSize * 0.76, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                }
             }
             .frame(width: width, alignment: .leading)
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([item.displayTitle, remaining(item)].compactMap { $0 }.joined(separator: ", "))
-        .accessibilityHint(item.playbackURL.scheme == "nova-tracker" ? "Opens title to choose a source" : "Plays from where you left off")
+        .accessibilityLabel([item.displayTitle, marqueeRemaining(item)].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityHint(item.playbackURL.scheme == "nova-tracker" ? "Opens title to find a source" : "Plays from where you left off")
+    }
+
+    private func artwork(for item: MediaItem) -> some View {
+        CachedAsyncImage(url: item.backdropURL ?? item.posterURL, maxPixel: 960) { image in
+            image.resizable().aspectRatio(contentMode: .fill)
+        } placeholder: {
+            Theme.Colors.card.overlay {
+                Image(systemName: item.isSeries ? "tv" : "film")
+                    .font(.system(size: width * 0.1, weight: .light))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+        }
     }
 
     private func caption(_ item: MediaItem) -> String? {
-        if let episode = item.episode { return episode.label + (remaining(item).map { " · \($0)" } ?? "") }
-        return remaining(item)
-    }
-
-    private func remaining(_ item: MediaItem) -> String? {
-        guard item.hasResumePoint, let duration = item.duration, duration.isFinite,
-              duration > item.lastPlayedPosition else { return nil }
-        let minutes = max(1, ((duration - item.lastPlayedPosition) / 60).rounded())
-        return "\(minutes.formatted(.number.precision(.fractionLength(0)))) min left"
+        if let episode = item.episode { return episode.label + (marqueeRemaining(item).map { " · \($0)" } ?? "") }
+        return marqueeRemaining(item)
     }
 
     private var titleSize: CGFloat {
@@ -492,6 +571,19 @@ struct OmniContinueWatchingRow: View {
         Theme.isPad ? 15 : 13
         #endif
     }
+}
+
+private func marqueeRemaining(_ item: MediaItem) -> String? {
+    guard item.playbackURL.scheme != "nova-tracker",
+          item.hasResumePoint, let duration = item.duration, duration.isFinite,
+          duration > item.lastPlayedPosition else { return nil }
+    let seconds = duration - item.lastPlayedPosition
+    let formatter = DateComponentsFormatter()
+    formatter.allowedUnits = seconds < 60 ? [.second] : [.hour, .minute]
+    formatter.unitsStyle = .abbreviated
+    formatter.maximumUnitCount = 2
+    guard let time = formatter.string(from: max(1, seconds.rounded(.up))) else { return nil }
+    return String(localized: "\(time) left")
 }
 
 // MARK: - Catalog group cards (iPhone)

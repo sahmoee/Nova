@@ -2,20 +2,15 @@
 //  AIView.swift
 //  Nova
 //
-//  Smart Search. Opens from Search as a browsable menu of assisted discovery tools,
-//  groups, so everything AI can do is visible at a glance — no typing required to
-//  get started. Tap a feature, tap a ready-made suggestion (or write your own
-//  prompt), and the results can be saved as a Home shelf, a collection, library
-//  additions, or a queue in one tap.
-//
-//  Online suggestions use the chosen provider. Library Search remains usable
-//  without linking any account or enabling an online service.
+//  Assisted discovery and library management. Save recommendations as shelves,
+//  collections, or queued titles. Library search also works with a local index.
 //
 
 import SwiftUI
 
 struct AIView: View {
     @Binding var path: NavigationPath
+    @EnvironmentObject private var nav: NavigationCoordinator
     @AppStorage(AISearchService.providerKey) private var providerRaw = AISearchService.provider.rawValue
     @AppStorage(AISearchService.workerURLKey) private var workerAddressRaw = ""
     @EnvironmentObject private var env: AppEnvironment
@@ -23,7 +18,8 @@ struct AIView: View {
     @AppStorage(SafeMode.key) private var safeMode = false
     @EnvironmentObject private var library: LibraryStore
 
-    @State private var capability: AISearchService.Capability = .discover
+    @State private var capability: AISearchService.Capability = .buildCollection
+    @State private var savedBuild: (collection: MediaCollection, suggested: Int)?
     @State private var prompt = ""
     @State private var catalogResults: [CatalogItem] = []
     @State private var libraryResults: [MediaItem] = []
@@ -31,11 +27,22 @@ struct AIView: View {
     @State private var state: ViewState = .idle
     @State private var lastPrompt = ""
     @State private var playerItem: MediaItem?
+    @State private var editItem: MediaItem?
     @State private var opensAISettings = false
+    @State private var management: Management?
+
+    private enum Management: String, Identifiable {
+        case shelves = "Manage Shelves"
+        case collections = "Manage Collections"
+        case cleanup = "Clean Up Library"
+        case duplicates = "Review Duplicates"
+
+        var id: String { rawValue }
+    }
     @State private var requestID = UUID()
     @FocusState private var promptFocused: Bool
 
-    enum ViewState: Equatable { case idle, working, results, empty, error(String) }
+    enum ViewState: Equatable { case idle, working, results, empty, error(String), saveError(String) }
 
     private var columns: [GridItem] { Theme.posterGridColumns }
 
@@ -49,7 +56,7 @@ struct AIView: View {
             return ["Something funny but not stupid", "A movie with aliens",
                     "Something short to watch tonight"]
         case .buildCollection:
-            return ["Best heist movies", "Cozy autumn watches", "Great courtroom dramas"]
+            return ["Build me a collection of Marvel movies in release order", "Build a collection of cozy autumn movies", "Build a collection of great courtroom dramas"]
         case .buildLineup:
             return ["Friday night, 3 films", "A horror double feature", "Date night picks"]
         case .similarTo:
@@ -104,33 +111,56 @@ struct AIView: View {
                 Theme.Colors.appBackground.ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                        header
+                        workspaceHeader
+                        composer
+                        if state == .idle {
+                            suggestionChips
+                        } else if state != .working {
+                            followUpPrompts
+                        }
                         if !aiIsConfigured || !suggestedProviderRaw.isEmpty {
                             setupBanner
-                        } else {
-                            Button("AI & Family", systemImage: "gearshape") { opensAISettings = true }
-                                .buttonStyle(NovaChipButtonStyle(providesSurface: true))
                         }
                         if capability.searchesLibrary && (state == .results || state == .empty),
                            let reason = env.aiSearch.lastFallbackReason {
-                            Text(reason).font(.appFont(14)).foregroundStyle(Theme.Colors.textSecondary)
+                            Label(reason, systemImage: "info.circle")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.Colors.textSecondary)
                         }
-                        capabilityPicker
-                        promptField
-                        suggestionChips
                         resultsSection
                     }
+                    .frame(maxWidth: 1100, alignment: .leading)
                     .padding(Theme.Spacing.edge)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                 }
             }
             #if os(tvOS)
             .tvRootMenu()
             #endif
+            .sheet(item: $management) { destination in
+                if destination == .shelves {
+                    HomeCustomizeView()
+                } else {
+                    NavigationStack {
+                        managementContent(destination)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Done") { management = nil }
+                                }
+                            }
+                    }
+                }
+            }
+            .navigationDestination(for: MediaCollection.self) { collection in
+                CollectionDetailView(collection: collection) { playerItem = $0 }
+            }
             .navigationDestination(for: CatalogItem.self) { item in
                 ContentDetailView(item: item)
             }
             .navigationDestination(isPresented: $opensAISettings) { AISearchSettingsView() }
+            .sheet(item: $editItem) { item in
+                NavigationStack { LibraryMetadataEditor(item: library.item(id: item.id) ?? item) }
+            }
             .novaFullScreenCover(item: $playerItem) { item in
                 // Present the player as a full-screen cover so no tab bar, sidebar,
                 // or mini-bar remains visible during playback on any platform.
@@ -139,14 +169,60 @@ struct AIView: View {
         }
         .onAppear {
             chooseAvailableTask()
+            openPendingTask()
             if let first = library.recentlyAdded.first ?? library.items.first {
                 ArtworkHeaderCoordinator.shared.select(first, in: .ai)
             }
         }
-        .onChange(of: aiIsConfigured) { _, _ in chooseAvailableTask() }
+        .onChange(of: nav.pendingAITask) { _, _ in openPendingTask() }
+        .onChange(of: aiIsConfigured) { wasConfigured, isConfigured in
+            if !wasConfigured && isConfigured && capability.searchesLibrary { capability = .buildCollection }
+            chooseAvailableTask()
+        }
+        .onChange(of: capability) { _, _ in resetResults() }
         .onChange(of: providerRaw) { _, _ in resetResults(clearPrompt: false) }
         .onChange(of: workerAddressRaw) { _, _ in
             if providerRaw == AIProvider.worker.rawValue { resetResults(clearPrompt: false) }
+        }
+    }
+
+    private var workspaceActions: some View {
+        Menu {
+            Button("AI & Family", systemImage: "gearshape") { opensAISettings = true }
+            Section("Library tools") {
+                Button(Management.shelves.rawValue, systemImage: "rectangle.split.3x1") { management = .shelves }
+                Button(Management.collections.rawValue, systemImage: "rectangle.stack") { management = .collections }
+                #if !os(tvOS)
+                Button(Management.cleanup.rawValue, systemImage: "wand.and.stars") { management = .cleanup }
+                Button(Management.duplicates.rawValue, systemImage: "rectangle.on.rectangle") { management = .duplicates }
+                #endif
+            }
+        } label: {
+            Label("Tools", systemImage: "slider.horizontal.3")
+                .font(.subheadline.weight(.semibold))
+        }
+        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+        .accessibilityLabel("AI settings and library tools")
+    }
+
+    @ViewBuilder
+    private func managementContent(_ destination: Management) -> some View {
+        switch destination {
+        case .shelves: EmptyView()
+        case .collections: CollectionsView(presentedFromAI: true)
+        case .cleanup: LibraryEnrichView()
+        case .duplicates: DuplicatesView()
+        }
+    }
+
+    private func openPendingTask() {
+        guard let task = nav.pendingAITask else { return }
+        nav.pendingAITask = nil
+        resetResults()
+        if aiIsConfigured || task.searchesLibrary {
+            capability = task
+        } else {
+            opensAISettings = true
         }
     }
 
@@ -154,8 +230,42 @@ struct AIView: View {
         if !aiIsConfigured && !capability.searchesLibrary { capability = .librarySearch }
     }
 
-    /// One compact chooser replaces the long feature-card directory. The prompt
-    /// remains visible, so changing what AI should do never interrupts the chat.
+    // MARK: - Discovery workspace
+
+    private var workspaceHeader: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    workspaceBadge.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: Theme.Spacing.md)
+                    workspaceActions
+                }
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    workspaceBadge
+                    workspaceActions
+                }
+            }
+            Text(aiIsConfigured ? "What do you want to build?" : "Find something to watch")
+                .font(.largeTitle.weight(.bold))
+                .foregroundStyle(Theme.Colors.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(aiIsConfigured
+                 ? "Build collections and watch orders from a plain-language prompt."
+                 : "Search the movies and shows already in your library.")
+                .font(.subheadline)
+                .foregroundStyle(Theme.Colors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var workspaceBadge: some View {
+        Label("Nova AI", systemImage: "sparkles")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(Theme.Colors.accent)
+    }
+
     private var capabilityPicker: some View {
         Menu {
             Picker("AI task", selection: $capability) {
@@ -170,96 +280,145 @@ struct AIView: View {
                 }
             }
         } label: {
-            HStack(spacing: Theme.Spacing.sm) {
-                Image(systemName: capability.systemImage)
-                    .foregroundStyle(Theme.Colors.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(capability.rawValue)
-                        .font(.appFont(18, weight: .semibold))
-                        .foregroundStyle(Theme.Colors.textPrimary)
-                    Text(capability.searchesLibrary && !aiIsConfigured
-                         ? "Search your own titles on this device"
-                         : capability.blurb)
-                        .font(.appFont(14))
-                        .foregroundStyle(Theme.Colors.textSecondary)
-                        .lineLimit(2)
-                }
-                Spacer()
-                Image(systemName: "chevron.up.chevron.down")
-                    .foregroundStyle(Theme.Colors.textTertiary)
-            }
-            .padding(Theme.Spacing.md)
-        }
-        .buttonStyle(NovaListRowStyle())
-        .accessibilityLabel("AI task, \(capability.rawValue)")
-        .disabled(state == .working)
-        .onChange(of: capability) { _, _ in resetResults() }
-    }
-
-    // MARK: - Headers
-
-    private var header: some View {
-        NovaGradientPageHeader(title: "AI",
-                               subtitle: "Discover, organize, and build your next watch",
-                               systemImage: "sparkles")
-            .padding(.horizontal, -Theme.Spacing.edge)
-            .padding(.top, -Theme.Spacing.edge)
-    }
-
-    // MARK: - Prompt input
-
-    private var promptField: some View {
-        HStack(spacing: Theme.Spacing.sm) {
-            Image(systemName: "sparkle.magnifyingglass")
-                .foregroundStyle(Theme.Colors.accent)
-            TextField(promptPlaceholder, text: $prompt, axis: .vertical)
-                .focused($promptFocused)
-                .font(.appFont(20))
-                .lineLimit(2...5)
-                .submitLabel(.search)
-                .onSubmit { run() }
-                .foregroundStyle(Theme.Colors.textPrimary)
-            if !prompt.isEmpty {
-                Button { prompt = "" } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.Colors.textTertiary)
-                }
-                .buttonStyle(NovaIconButtonStyle())
-                // Accessibility: icon-only clear button needs a spoken name.
-                .accessibilityLabel("Clear prompt")
-            }
-            Button { run() } label: {
-                Text(capability.searchesLibrary ? "Search" : "Generate")
-                    .font(.appFont(18, weight: .bold))
-            }
-            .novaRowStyle()
-            .disabled(state == .working || (!aiIsConfigured && !capability.searchesLibrary)
-                      || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && capability != .surpriseMe))
-        }
-        .padding(Theme.Spacing.md)
-        .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-    }
-
-    private var promptPlaceholder: String {
-        capability.searchesLibrary && !aiIsConfigured ? "Try a movie or show title" : capability.placeholder
-    }
-
-    private var suggestionChips: some View {
-        Menu {
-            ForEach(suggestions, id: \.self) { suggestion in
-                Button(suggestion) {
-                    prompt = suggestion
-                    run()
-                }
-            }
-        } label: {
-            Label("Prompt ideas", systemImage: "lightbulb")
-                .font(.appFont(16, weight: .semibold))
-                .foregroundStyle(Theme.Colors.textSecondary)
+            Label(capability.rawValue, systemImage: capability.systemImage)
+                .font(.subheadline.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .buttonStyle(NovaChipButtonStyle(providesSurface: true))
-        .accessibilityHint("Choose a suggested search")
+        .accessibilityLabel("AI task, \(capability.rawValue)")
+        .accessibilityIdentifier("nova.ai.task")
         .disabled(state == .working)
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            Text(capability.searchesLibrary ? "Search your library" : (capability == .buildCollection ? "Build a collection" : "Ask Nova"))
+                .font(.headline)
+                .foregroundStyle(Theme.Colors.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+            HStack(alignment: .top, spacing: Theme.Spacing.sm) {
+                TextField("Prompt", text: $prompt, prompt: Text(promptPlaceholder)
+                    .foregroundStyle(Theme.Colors.textSecondary), axis: .vertical)
+                    .focused($promptFocused)
+                    .font(.title3)
+                    .lineLimit(2...5)
+                    .submitLabel(capability == .buildCollection ? .done : .search)
+                    .onSubmit {
+                        if capability == .buildCollection { promptFocused = false } else { run() }
+                    }
+                    .foregroundStyle(Theme.Colors.textPrimary)
+                    .accessibilityLabel(capability.searchesLibrary ? "Library search prompt" : "Ask Nova prompt")
+                    .accessibilityIdentifier("nova.ai.prompt")
+                if !prompt.isEmpty {
+                    Button { prompt = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(Theme.Colors.textTertiary)
+                    }
+                    .buttonStyle(NovaIconButtonStyle())
+                    .accessibilityLabel("Clear prompt")
+                }
+            }
+            .padding(Theme.Spacing.md)
+            .background(Theme.Colors.backgroundElevated, in: RoundedRectangle(cornerRadius: 16))
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    capabilityPicker.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: Theme.Spacing.md)
+                    submitButton.fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    capabilityPicker
+                    submitButton
+                }
+            }
+        }
+        .padding(Theme.Spacing.lg)
+        .background {
+            RoundedRectangle(cornerRadius: 26)
+                .fill(Theme.Colors.card)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 26)
+                        .fill(Theme.Colors.cardGradient)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 26)
+                        .strokeBorder(Theme.Colors.accent.opacity(promptFocused ? 0.75 : 0.24), lineWidth: 1)
+                }
+        }
+    }
+
+    private var submitButton: some View {
+        Button { run() } label: {
+            Label(capability.searchesLibrary ? "Search" : (capability == .buildCollection
+                      ? (AISearchService.requestedCollectionCount(in: prompt) == 1 ? "Build & Save" : "Preview Collections")
+                      : "Find picks"),
+                  systemImage: capability.searchesLibrary ? "magnifyingglass" : "arrow.up")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(Theme.Colors.onAccent)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(Theme.Colors.accent)
+        .accessibilityIdentifier("nova.ai.submit")
+        .disabled(state == .working || (!aiIsConfigured && !capability.searchesLibrary)
+                  || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && capability != .surpriseMe))
+    }
+
+    private var promptPlaceholder: String {
+        if capability == .buildCollection { return "Build me a collection of Marvel movies in order" }
+        return capability.searchesLibrary && !aiIsConfigured ? "Try a movie or show title" : capability.placeholder
+    }
+
+    private var suggestionChips: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text("Try a prompt")
+                .font(.headline)
+                .foregroundStyle(Theme.Colors.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 205), spacing: Theme.Spacing.sm)],
+                      alignment: .leading, spacing: Theme.Spacing.sm) {
+                ForEach(suggestions, id: \.self) { suggestion in
+                    Button {
+                        useSuggestion(suggestion)
+                    } label: {
+                        HStack(alignment: .top, spacing: Theme.Spacing.sm) {
+                            Image(systemName: "arrow.up.left")
+                                .foregroundStyle(Theme.Colors.accent)
+                                .accessibilityHidden(true)
+                            Text(suggestion)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.Colors.textPrimary)
+                        .padding(Theme.Spacing.md)
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                    }
+                    .buttonStyle(NovaListRowStyle())
+                    .accessibilityHint("Runs this search")
+                }
+            }
+        }
+    }
+
+    private func useSuggestion(_ suggestion: String) {
+        prompt = suggestion
+        if capability == .buildCollection { promptFocused = true } else { run() }
+    }
+
+    private var followUpPrompts: some View {
+        Menu {
+            ForEach(suggestions, id: \.self) { suggestion in
+                Button(suggestion) {
+                    useSuggestion(suggestion)
+                }
+            }
+        } label: {
+            Label("Try another prompt", systemImage: "lightbulb")
+                .font(.subheadline.weight(.semibold))
+        }
+        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
     }
 
     // MARK: - Results
@@ -272,40 +431,16 @@ struct AIView: View {
         case .working:
             HStack(spacing: Theme.Spacing.md) {
                 ProgressView().tint(Theme.Colors.accent)
-                Text(capability.searchesLibrary ? "Searching your library…" : "Building your picks…")
+                Text(capability.searchesLibrary ? "Searching your library…" : (capability == .buildCollection ? "Building your collection…" : "Building your picks…"))
                     .font(.appFont(18))
                     .foregroundStyle(Theme.Colors.textSecondary)
             }
             .padding(.top, Theme.Spacing.lg)
         case .results:
-            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                if !lastPrompt.isEmpty {
-                    Text("Results for “\(lastPrompt)”")
-                        .font(.appFont(20, weight: .semibold))
-                        .foregroundStyle(Theme.Colors.textPrimary)
-                }
-                if !collectionSuggestions.isEmpty {
-                    collectionProposalSection
-                } else if !capability.searchesLibrary {
-                    saveActions
-                    LazyVGrid(columns: columns, spacing: Theme.Spacing.lg) {
-                        ForEach(catalogResults) { item in
-                            NavigationLink(value: item) {
-                                catalogCard(item)
-                            }
-                            .buttonStyle(NovaArtworkButtonStyle())
-                            .overlay(alignment: .topTrailing) {
-                                quickAddButton(item)
-                            }
-                        }
-                    }
-                } else {
-                    LazyVGrid(columns: columns, spacing: Theme.Spacing.lg) {
-                        ForEach(libraryResults) { item in
-                            MediaCard(item: item, artworkScope: .ai) { playerItem = item }
-                        }
-                    }
-                }
+            if let savedBuild {
+                savedCollectionCard(savedBuild.collection, suggested: savedBuild.suggested)
+            } else {
+                standardResults
             }
         case .empty:
             ContentStateView(state: .empty(
@@ -314,6 +449,13 @@ struct AIView: View {
                 message: capability.searchesLibrary
                     ? "Nothing in your library matched that. Try different words."
                     : "AI couldn't turn that into titles we could find. Try rephrasing."))
+                .frame(height: 320)
+        case .saveError(let msg):
+            ContentStateView(state: .error(
+                title: "Collection not saved",
+                message: msg,
+                actionTitle: "Build & Save Again",
+                action: { run() }))
                 .frame(height: 320)
         case .error(let msg):
             ContentStateView(state: .error(
@@ -325,13 +467,73 @@ struct AIView: View {
         }
     }
 
+    @ViewBuilder private var standardResults: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            if !lastPrompt.isEmpty {
+                Text("Results for “\(lastPrompt)”")
+                    .font(.appFont(20, weight: .semibold))
+                    .foregroundStyle(Theme.Colors.textPrimary)
+            }
+            if !collectionSuggestions.isEmpty {
+                collectionProposalSection
+            } else if !capability.searchesLibrary {
+                saveActions
+                LazyVGrid(columns: columns, spacing: Theme.Spacing.lg) {
+                    ForEach(catalogResults) { item in
+                        NavigationLink(value: item) {
+                            catalogCard(item)
+                        }
+                        .buttonStyle(NovaArtworkButtonStyle())
+                        .overlay(alignment: .topTrailing) {
+                            quickAddButton(item)
+                        }
+                    }
+                }
+            } else {
+                LazyVGrid(columns: columns, spacing: Theme.Spacing.lg) {
+                    ForEach(libraryResults) { item in
+                        MediaCard(item: library.item(id: item.id) ?? item, artworkScope: .ai) { playerItem = item }
+                            .contextMenu {
+                                Button("Edit Details", systemImage: "pencil") { editItem = item }
+                            }
+                    }
+                }
+            }
+        }
+    }
+
+    private func savedCollectionCard(_ collection: MediaCollection, suggested: Int) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Label("Saved to Library → Collections", systemImage: "checkmark.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.Colors.accent)
+            Text(collection.name).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+            Text("\(collection.count) catalog matches, in watch order.")
+                .foregroundStyle(Theme.Colors.textSecondary)
+            if collection.count < suggested {
+                Text("Some suggestions couldn’t be matched and weren’t added.")
+                    .foregroundStyle(Theme.Colors.textSecondary)
+            }
+            Text("Each build can add up to 24 titles. Check your collection for gaps.")
+                .font(.footnote).foregroundStyle(Theme.Colors.textSecondary)
+            NavigationLink(value: collection) {
+                Label("Open Collection", systemImage: "rectangle.stack")
+            }
+            .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Theme.Spacing.lg)
+        .background(Theme.Colors.card, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+        .accessibilityIdentifier("nova.ai.savedCollection")
+    }
+
     private var setupBanner: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             Label(setupTitle, systemImage: safeMode ? "shield" : "sparkles")
-                .font(.appFont(17, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Theme.Colors.textPrimary)
             Text(setupMessage)
-                .font(.appFont(15))
+                .font(.footnote)
                 .foregroundStyle(Theme.Colors.textSecondary)
             Button("AI & Family", systemImage: "gearshape") { opensAISettings = true }
                 .font(.appFont(15, weight: .semibold))
@@ -380,6 +582,7 @@ struct AIView: View {
     private func resetResults(clearPrompt: Bool = true) {
         requestID = UUID()
         catalogResults = []; libraryResults = []; collectionSuggestions = []
+        savedBuild = nil
         state = .idle; lastPrompt = ""
         if clearPrompt { prompt = "" }
     }
@@ -392,6 +595,7 @@ struct AIView: View {
         // Surprise Me can run with no text; everything else needs a prompt.
         guard !q.isEmpty || task == .surpriseMe else { return }
         promptFocused = false
+        savedBuild = nil
         lastPrompt = q
         state = .working
         let id = UUID()
@@ -415,6 +619,20 @@ struct AIView: View {
                         collectionSuggestions = suggestions
                         catalogResults = []
                         state = suggestions.isEmpty ? .empty : .results
+                    } else if task == .buildCollection {
+                        let built = try await env.aiSearch.buildCollection(for: q)
+                        guard requestID == id else { return }
+                        collectionSuggestions = []
+                        catalogResults = []
+                        guard !built.items.isEmpty else { state = .empty; return }
+                        let proposed = built.items.map { $0.asLibraryItem() }
+                        guard let saved = library.saveBuiltCollection(name: built.name, items: proposed) else {
+                            state = .saveError(library.lastPersistenceError ?? "Check available storage and try again.")
+                            return
+                        }
+                        savedBuild = (saved, built.suggestedCount)
+                        state = .results
+                        ToastCenter.shared.show("Saved to Library → Collections")
                     } else {
                         let items = try await env.aiSearch.run(task, userText: q, limit: 24)
                         guard requestID == id else { return }
@@ -451,6 +669,13 @@ struct AIView: View {
                         Spacer()
                         Button("Dismiss") { dismissCollectionSuggestion(suggestion.id) }
                             .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                        if !library.collections.isEmpty {
+                            Menu("Add to Collection") {
+                                ForEach(library.collections) { collection in
+                                    Button(collection.name) { saveCollectionSuggestion(suggestion, to: collection) }
+                                }
+                            }
+                        }
                         Button("Save") { saveCollectionSuggestion(suggestion) }
                             .buttonStyle(NovaChipButtonStyle(providesSurface: true))
                     }
@@ -483,18 +708,32 @@ struct AIView: View {
         }
     }
 
-    private func saveCollectionSuggestion(_ suggestion: AISearchService.CollectionSuggestion) {
-        guard let collection = library.createCollection(name: suggestion.name, systemImage: capability.systemImage) else {
+    private func saveCollectionSuggestion(_ suggestion: AISearchService.CollectionSuggestion,
+                                          to existing: MediaCollection? = nil) {
+        guard let collection = existing ?? library.createCollection(name: suggestion.name, systemImage: capability.systemImage) else {
             ToastCenter.shared.show(library.lastPersistenceError ?? "Could not save collection")
             return
         }
-        for item in suggestion.items {
-            let libraryItem = item.asLibraryItem()
-            library.add(libraryItem)
-            library.addToCollection(collection.id, item: libraryItem)
+        let items = suggestion.items.map { $0.asLibraryItem() }
+        if add(items, to: collection) {
+            collectionSuggestions.removeAll { $0.id == suggestion.id }
         }
-        collectionSuggestions.removeAll { $0.id == suggestion.id }
-        ToastCenter.shared.show("Saved \(suggestion.items.count) to “\(suggestion.name)”")
+    }
+
+    @discardableResult
+    private func add(_ items: [MediaItem], to collection: MediaCollection) -> Bool {
+        library.add(contentsOf: items)
+        let libraryKeys = Set(library.items.map(\.contentKey))
+        let available = items.filter { libraryKeys.contains($0.contentKey) }
+        library.addToCollection(collection.id, items: available)
+        guard available.count == items.count,
+              let saved = library.collections.first(where: { $0.id == collection.id }),
+              Set(items.map(\.contentKey)).isSubset(of: Set(saved.contentKeys)) else {
+            ToastCenter.shared.show(library.lastPersistenceError ?? "Could not save all titles")
+            return false
+        }
+        ToastCenter.shared.show("Saved to “\(saved.name)”")
+        return true
     }
 
     private func dismissCollectionSuggestion(_ id: UUID) {
@@ -526,6 +765,14 @@ struct AIView: View {
                             .font(.appFont(15, weight: .semibold))
                     }
                     .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+
+                    if !library.collections.isEmpty {
+                        Menu("Add to Collection") {
+                            ForEach(library.collections) { collection in
+                                Button(collection.name) { add(resultItems(), to: collection) }
+                            }
+                        }
+                    }
 
                     Button {
                         addAllToLibrary()
@@ -571,11 +818,7 @@ struct AIView: View {
             ToastCenter.shared.show(library.lastPersistenceError ?? "Could not save collection")
             return
         }
-        for item in resultItems() {
-            library.add(item)
-            library.addToCollection(collection.id, item: item)
-        }
-        ToastCenter.shared.show("Saved \(catalogResults.count) to “\(name)”")
+        add(resultItems(), to: collection)
     }
 
     private func addAllToLibrary() {
@@ -745,7 +988,7 @@ struct NewAndHotView: View {
                 image.resizable().aspectRatio(contentMode: .fill)
             } placeholder: { Rectangle().fill(Theme.Colors.card).shimmering() }
             .frame(maxWidth: .infinity).frame(height: Theme.isCompact ? 360 : 500).clipped()
-            LinearGradient(colors: [.clear, .black.opacity(0.35), .black], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [.clear, Theme.Colors.background.opacity(0.47), Theme.Colors.background], startPoint: .top, endPoint: .bottom)
             LinearGradient(colors: [.black.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                 Text("TOP PICK IN NEW & HOT").font(.appFont(13, weight: .black)).tracking(1.1).foregroundStyle(Theme.Colors.accent)

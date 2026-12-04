@@ -1,5 +1,60 @@
 import Foundation
 
+/// The collection builder accepts only exact, unambiguous catalog matches.
+struct NovaCollectionBuildRequest: Sendable {
+    static let titleLimit = 24
+    let query: String
+
+    var kind: ContentType? {
+        let terms = Set(Self.titleKey(query).split(separator: " "))
+        let movies = !terms.isDisjoint(with: ["movie", "movies", "film", "films"])
+        let shows = !terms.isDisjoint(with: ["series", "show", "shows", "tv"])
+        if movies == shows { return nil }
+        return movies ? .movie : .series
+    }
+
+    var name: String {
+        let subject = query.replacingOccurrences(
+            of: #"(?i)^\s*(?:(?:please\s+)?(?:build|create|make)\s+(?:me\s+)?)?(?:(?:a|one)\s+)?collection\s+(?:of|for)\s+"#,
+            with: "", options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = String(subject.prefix(96))
+        if let first = label.first { return first.uppercased() + label.dropFirst() }
+        return "AI Collection"
+    }
+
+    var providerPrompt: String {
+        """
+        Build one ordered collection of real released movies and TV shows for this request.
+        Respect its scope and count, up to \(Self.titleLimit) titles. For unspecified watch order use release order; use story order if explicitly requested.
+        Return exact catalog titles in order, without duplicates. For an ambiguous title, append the release year in parentheses if possible.
+        Request: \(query.prefix(850))
+        """
+    }
+
+    static func titleKey(_ title: String) -> String {
+        title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    static func titleAndYear(_ raw: String) -> (String, Int?) {
+        guard let match = raw.range(of: #"\s+\(\d{4}\)$"#, options: .regularExpression) else { return (raw, nil) }
+        return (String(raw[..<match.lowerBound]), Int(raw.suffix(5).dropLast()))
+    }
+
+    func match(_ raw: String, in candidates: [CatalogItem]) -> CatalogItem? {
+        let (title, year) = Self.titleAndYear(raw)
+        let expected = Self.titleKey(title)
+        let desiredKind = kind
+        var seen = Set<String>()
+        let exact = candidates.filter {
+            Self.titleKey($0.title) == expected && (year == nil || $0.year == year)
+                && (desiredKind == nil || $0.contentID.type == desiredKind) && seen.insert($0.id).inserted
+        }
+        return exact.count == 1 ? exact.first : nil
+    }
+}
+
 /// Pure library mutations shared by device code and local regression fixtures.
 enum LibraryMutationPolicy {
     struct Reconciliation {
@@ -89,9 +144,17 @@ enum LibraryMutationPolicy {
         updated.tags = existing.tags
         updated.isHidden = existing.isHidden
         updated.legalAccessConfirmed = existing.legalAccessConfirmed
-        if updated.posterURL == nil { updated.posterURL = refreshingSource ? existing.posterURL : incoming.posterURL }
-        if updated.backdropURL == nil { updated.backdropURL = refreshingSource ? existing.backdropURL : incoming.backdropURL }
-        if updated.subtitles.isEmpty { updated.subtitles = refreshingSource ? existing.subtitles : incoming.subtitles }
+        updated.editedFields = existing.editedFields
+        if existing.editedFields?.contains(.title) == true { updated.title = existing.title }
+        if existing.editedFields?.contains(.poster) == true {
+            updated.posterURL = existing.posterURL
+        } else if updated.posterURL == nil { updated.posterURL = refreshingSource ? existing.posterURL : incoming.posterURL }
+        if existing.editedFields?.contains(.backdrop) == true {
+            updated.backdropURL = existing.backdropURL
+        } else if updated.backdropURL == nil { updated.backdropURL = refreshingSource ? existing.backdropURL : incoming.backdropURL }
+        if existing.editedFields?.contains(.subtitles) == true {
+            updated.subtitles = existing.subtitles
+        } else if updated.subtitles.isEmpty { updated.subtitles = refreshingSource ? existing.subtitles : incoming.subtitles }
         if updated.skipSegments.isEmpty { updated.skipSegments = refreshingSource ? existing.skipSegments : incoming.skipSegments }
         if !refreshingSource {
             if updated.title.isEmpty { updated.title = incoming.title }

@@ -236,14 +236,11 @@ struct PlayerView: View {
 
                     // Go back to pick a different stream — surfaced first when the
                     // issue is the stream itself (expired/timeout/no-stream).
-                    FocusableButton(title: onStreamExpired != nil && reason.suggestsDifferentStream
-                                        ? "Try Next Stream" : "Choose a different stream",
+                    FocusableButton(title: onStreamExpired != nil ? "Choose Another Source" : "Go Back",
                                     systemImage: "list.bullet",
                                     prominent: reason.suggestsDifferentStream) {
-                        // If this was a dead-stream failure and the picker gave us a
-                        // failover hook, tell it to skip this stream and auto-play the
-                        // next before we pop back.
-                        if reason.suggestsDifferentStream { onStreamExpired?() }
+                        // Return to manual selection instead of replaying a source.
+                        onStreamExpired?()
                         dismiss()
                     }
                     .frame(maxWidth: 460)
@@ -378,20 +375,13 @@ struct PlayerView: View {
 
             switch model.state {
             case .loading:
-                ZStack {
-                    if let artwork = item.backdropURL ?? item.posterURL {
-                        CachedAsyncImage(url: artwork, maxPixel: 1600) { image in
-                            image.resizable().aspectRatio(contentMode: .fill)
-                                .blur(radius: 20).scaleEffect(1.08)
-                        } placeholder: { Color.black }
-                        .ignoresSafeArea()
-                    }
-                    Color.black.opacity(0.68).ignoresSafeArea()
-                    LoadingView(message: model.isReconnecting
-                                    ? "Connection dropped. Reconnecting…"
-                                    : "Preparing \(item.displayTitle)…",
-                                systemImage: model.isReconnecting ? "wifi.exclamationmark" : "play.fill")
+                PlayerOpeningState(item: item, isReconnecting: model.isReconnecting,
+                                   hasSourcePicker: onStreamExpired != nil) {
+                    model.stopAndSave()
+                    onStreamExpired?()
+                    dismiss()
                 }
+                .accessibilityHidden(resumePromptPosition != nil)
             case .ready:
                 // Native AVPlayerViewController UI: scrubbing, subtitle/audio menus,
                 // fullscreen toggle, Picture in Picture, and AirPlay. In fullscreen the
@@ -474,6 +464,7 @@ struct PlayerView: View {
                 isLoading: model.isLoadingSubtitles,
                 statusMessage: model.subtitleStatusMessage,
                 onRefresh: { Task { await model.refreshSubtitlesFromProviders() } },
+                onFindPreferred: { Task { await model.findPreferredSubtitles() } },
                 onSelect: { model.selectSubtitle($0) }
             )
             #if os(iOS)

@@ -99,7 +99,13 @@ final class ViewingProfileStore: ObservableObject {
             preferences = saved.preferences
             legacyPreferences = saved.preferences
         } else {
-            let primary = ViewingProfile(name: "My Profile", systemImage: "person.crop.circle.fill")
+            // Keep the never-configured profile stable across launches without
+            // uploading a new profile or migrating anybody's saved preferences.
+            let defaults = UserDefaults.standard
+            let key = "nova.profile.localDefaultID"
+            let id = defaults.string(forKey: key).flatMap(UUID.init(uuidString:)) ?? UUID()
+            defaults.set(id.uuidString, forKey: key)
+            let primary = ViewingProfile(id: id, name: "My Profile", systemImage: "person.crop.circle.fill")
             profiles = [primary]
             activeProfileID = primary.id
             preferences = AppleTVExperiencePreferences()

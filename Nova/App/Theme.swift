@@ -157,15 +157,17 @@ enum Theme {
     // MARK: - Colors
 
     enum Colors {
-        static let background = Color.black
-        static let backgroundElevated = Color(white: 0.07)
-
-        static let card = Color(white: 0.12)
-        static let cardElevated = Color(white: 0.18)
+        // Marquee: ink canvas, cool slate surfaces, and white action hierarchy.
+        // The video canvas intentionally keeps its own true-black backdrop.
+        static let background = Color(red: 0.028, green: 0.051, blue: 0.088)
+        static let backgroundElevated = Color(red: 0.052, green: 0.080, blue: 0.124)
+        static let card = Color(red: 0.077, green: 0.109, blue: 0.160)
+        static let cardElevated = Color(red: 0.115, green: 0.153, blue: 0.211)
+        static let controlSelected = Color(red: 0.150, green: 0.192, blue: 0.252)
 
         static let accent = Color.white
         static let accentSecondary = Color(white: 0.72)
-        static let onAccent = Color(white: 0.10)
+        static let onAccent = background
         static let iconRed = Color.red
         static let iconGraphite = Color.secondary
         static let iconSilver = Color.secondary
@@ -196,13 +198,13 @@ enum Theme {
         #if os(tvOS)
         static let appBackground = TVReferenceStyle.canvas
         #else
-        static let appBackground = LinearGradient(colors: [background, background],
+        static let appBackground = LinearGradient(colors: [backgroundElevated, background],
                                                   startPoint: .top, endPoint: .bottom)
 
         #endif
 
         static let cardGradient = LinearGradient(
-            colors: [card, card],
+            colors: [cardElevated, card],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -224,7 +226,7 @@ enum Theme {
         )
 
         static let controlGlass = LinearGradient(
-            colors: [cardElevated, cardElevated],
+            colors: [controlSelected, cardElevated],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -342,11 +344,11 @@ enum Theme {
     // MARK: - Typography helpers
 
     enum Font {
-        static func heroTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(60), weight: .semibold, design: .serif) }
-        static func sectionTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(30), weight: .semibold, design: .serif) }
+        static func heroTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(60), weight: .semibold, design: .default) }
+        static func sectionTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(30), weight: .semibold, design: .default) }
         static func cardTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(22), weight: .semibold) }
         static func cardSubtitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(18), weight: .regular) }
-        static func screenTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(56), weight: .semibold, design: .serif) }
+        static func screenTitle() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(56), weight: .semibold, design: .default) }
         static func eyebrow() -> SwiftUI.Font { .system(size: Theme.dynamicFontSize(13), weight: .semibold) }
     }
 }

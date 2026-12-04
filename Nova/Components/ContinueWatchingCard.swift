@@ -54,6 +54,7 @@ struct ContinueWatchingCard: View {
                   widthOverride: cardWidth,
                   heightOverride: cardHeight,
                   opensPlayback: true,
+                  prefersResumeStill: true,
                   topLeadingBadge: progressBadge,
                   action: onPlay)
             .contextMenu {

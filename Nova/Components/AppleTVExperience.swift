@@ -527,7 +527,7 @@ private struct QuickAccessArtwork: View {
         GeometryReader { geometry in
             if visibleURLs.isEmpty {
                 ZStack {
-                    Color(white: 0.10)
+                    Theme.Colors.backgroundElevated
                     Image(systemName: systemImage)
                         .font(.appFont(52, weight: .medium))
                         .symbolRenderingMode(.hierarchical)
@@ -541,7 +541,7 @@ private struct QuickAccessArtwork: View {
                                 .resizable()
                                 .aspectRatio(contentMode: .fill)
                         } placeholder: {
-                            Color(white: 0.12)
+                            Theme.Colors.card
                         }
                         .frame(width: artworkWidth(index: index,
                                                    count: visibleURLs.count,
@@ -983,7 +983,7 @@ enum TVReferenceStyle {
     static let top: CGFloat = 42
     static let controlHeight: CGFloat = 56
     static let cornerRadius: CGFloat = Theme.Radius.button
-    static let canvas = LinearGradient(colors: [Theme.Colors.background, Theme.Colors.background],
+    static let canvas = LinearGradient(colors: [Theme.Colors.backgroundElevated, Theme.Colors.background],
                                        startPoint: .top, endPoint: .bottom)
 }
 
@@ -1022,22 +1022,12 @@ extension View {
 struct TVPageHeading: View {
     let title: String
     let systemImage: String
-    @Environment(\.openTVMenu) private var openMenu
     var body: some View {
-        Button(action: openMenu) {
-            HStack(spacing: 10) {
-                Image(systemName: "chevron.left").font(.system(size: 23, weight: .semibold))
-                Image(systemName: systemImage)
-                    .font(.system(size: 24, weight: .medium))
-                    .frame(width: 42, height: 42)
-                    .background(.white.opacity(0.12), in: Circle())
-                Text(title).font(.system(size: 26, weight: .semibold, design: .serif))
-            }
-            .padding(.horizontal, 10).frame(height: TVReferenceStyle.controlHeight)
-        }
-        .buttonStyle(TVReferenceButtonStyle(cornerRadius: 28))
-        .accessibilityLabel("\(title), open navigation menu")
-        .accessibilityHint("You can also press Back on the remote")
+        Label(title, systemImage: systemImage)
+            .font(.system(size: 26, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(height: TVReferenceStyle.controlHeight)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -1070,7 +1060,7 @@ struct TVReferenceButtonStyle: ButtonStyle {
             let active = focused && enabled
             let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             let opaque = reduceTransparency || contrast == .increased
-            let background = active ? Color.white : Color(white: selected || prominent ? 0.23 : 0.16)
+            let background = active ? Color.white : (selected || prominent ? Theme.Colors.controlSelected : Theme.Colors.cardElevated)
             configuration.label
                 // Child labels should use semantic primary/secondary, not literal white.
                 .environment(\.colorScheme, active ? .light : .dark)

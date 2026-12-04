@@ -318,3 +318,47 @@ struct TMDBRelatedEntry: Codable {
         case releaseDate = "release_date"
     }
 }
+
+
+// MARK: - Tracker calendar date policy
+
+enum TrackerCalendarDatePolicy {
+    static let movieWindowDays = 90
+
+    /// Provider dates are civil dates, not UTC broadcast times. Keep the day the
+    /// provider sent when groups are displayed in the viewer's time zone.
+    static func day(_ raw: String?, calendar: Calendar) -> Date? {
+        guard let raw, raw.utf8.count == 10 else { return nil }
+        let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let y = Int(parts[0]), let m = Int(parts[1]), let d = Int(parts[2]),
+              (1900...2200).contains(y), (1...12).contains(m), (1...31).contains(d) else { return nil }
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        guard let date = gregorian.date(from: DateComponents(year: y, month: m, day: d, hour: 12)),
+              gregorian.component(.day, from: date) == d,
+              gregorian.component(.month, from: date) == m else { return nil }
+        return calendar.startOfDay(for: date)
+    }
+
+    static func isUpcoming(_ day: Date, now: Date, calendar: Calendar) -> Bool {
+        day >= calendar.startOfDay(for: now)
+    }
+
+    static func movieDay(_ raw: String?, now: Date, calendar: Calendar) -> Date? {
+        let today = calendar.startOfDay(for: now)
+        guard let date = day(raw, calendar: calendar), date >= today,
+              let limit = calendar.date(byAdding: .day, value: movieWindowDays, to: today),
+              date <= limit else { return nil }
+        return date
+    }
+
+    static func couldReleaseSoon(year: Int?, now: Date, calendar: Calendar) -> Bool {
+        guard let year else { return true }
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        let limit = gregorian.date(byAdding: .day, value: movieWindowDays, to: now) ?? now
+        return (gregorian.component(.year, from: now)...gregorian.component(.year, from: limit)).contains(year)
+    }
+}

@@ -58,7 +58,7 @@ struct TVHomeHeroCarousel: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .bottomLeading) {
-                Color.black
+                Theme.Colors.background
                 if let item = currentItem {
                     artwork(for: item, width: geometry.size.width)
                         .accessibilityHidden(true)
@@ -132,7 +132,7 @@ struct TVHomeHeroCarousel: View {
                         .frame(width: width, height: height, alignment: .topTrailing)
                 }
             } placeholder: {
-                Color(white: 0.055)
+                Theme.Colors.backgroundElevated
             }
             .id(item.backdropURL ?? item.posterURL)
             .transition(.opacity)
@@ -343,7 +343,7 @@ private struct TVContinueWatchingCard: View {
                     CachedAsyncImage(url: item.backdropURL ?? item.posterURL, maxPixel: 960) { image in
                         image.resizable().aspectRatio(contentMode: .fill)
                     } placeholder: {
-                        Color(white: 0.10)
+                        Theme.Colors.card
                             .overlay {
                                 Image(systemName: item.isSeries ? "tv" : "film")
                                     .font(.appFont(40, weight: .light))
