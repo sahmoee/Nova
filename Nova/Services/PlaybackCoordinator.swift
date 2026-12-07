@@ -59,4 +59,7 @@ final class PlaybackCoordinator {
 
     /// Whether something is currently active.
     var hasActivePlayer: Bool { active != nil }
+
+    /// The active player, for system remote commands.
+    var activePlayer: StoppablePlayer? { active }
 }

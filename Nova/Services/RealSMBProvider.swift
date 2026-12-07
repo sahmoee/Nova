@@ -29,16 +29,15 @@ actor RealSMBProvider: SMBProviding {
     // MARK: - Connect
 
     func connect(to share: SMBShare) async throws {
-        let enteredHost = share.host.trimmingCharacters(in: .whitespaces)
-        let host = await SMBHostResolver.preferredHost(for: enteredHost)
+        let host = share.host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else { throw SMBError.hostUnreachable }
         // 127.0.0.1 / localhost on the device points at the device itself, not the
         // user's computer — a common mistake. Catch it with a helpful message.
         let lowerHost = host.lowercased()
-        if lowerHost == "127.0.0.1" || lowerHost == "localhost" || lowerHost == "::1" {
+        if lowerHost == "127.0.0.1" || lowerHost == "localhost" || lowerHost == "::1" || lowerHost == "[::1]" {
             throw SMBError.loopbackHost
         }
-        guard let url = URL(string: "smb://\(host)") else { throw SMBError.hostUnreachable }
+        guard let url = SMBHostResolver.endpointURL(for: host) else { throw SMBError.hostUnreachable }
 
         // Credentials from Keychain (empty username => guest).
         let rawPassword = try savedPassword(for: share.keychainAccount)
@@ -61,7 +60,7 @@ actor RealSMBProvider: SMBProviding {
         do {
             try await manager.connectShare(name: share.shareName)
         } catch {
-            NovaLog.network.error("SMB connect failed for user length \(user.count, privacy: .public), password length \(password.count, privacy: .public): \(String(describing: error), privacy: .public)")
+            NovaLog.network.error("SMB share connection failed (code \((error as NSError).code, privacy: .public))")
             throw mapError(error)
         }
 
@@ -73,13 +72,13 @@ actor RealSMBProvider: SMBProviding {
     /// Connects to the server (no specific share) and lists its shares so the user
     /// can pick one — mirrors how the Files app shows shares under a server.
     func listShares(host: String, username: String, keychainAccount: String) async throws -> [String] {
-        let trimmed = await SMBHostResolver.preferredHost(for: host)
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw SMBError.hostUnreachable }
         let lowerHost = trimmed.lowercased()
-        if lowerHost == "127.0.0.1" || lowerHost == "localhost" || lowerHost == "::1" {
+        if lowerHost == "127.0.0.1" || lowerHost == "localhost" || lowerHost == "::1" || lowerHost == "[::1]" {
             throw SMBError.loopbackHost
         }
-        guard let url = URL(string: "smb://\(trimmed)") else { throw SMBError.hostUnreachable }
+        guard let url = SMBHostResolver.endpointURL(for: trimmed) else { throw SMBError.hostUnreachable }
 
         let password = try savedPassword(for: keychainAccount)
         let user = username.isEmpty ? "guest" : username
@@ -211,6 +210,8 @@ actor RealSMBProvider: SMBProviding {
     private func mapError(_ error: Error) -> SMBError {
         let ns = error as NSError
         let desc = ns.localizedDescription.uppercased()
+
+        if SMBHostResolver.isNameResolutionFailure(error) { return .nameResolutionFailed }
 
         // SMB/NT status codes are surfaced in the description text by AMSMB2.
         if desc.contains("LOGON_FAILURE") || desc.contains("ACCESS_DENIED")

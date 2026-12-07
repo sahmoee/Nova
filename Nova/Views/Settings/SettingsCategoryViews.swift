@@ -14,6 +14,10 @@ import SwiftUI
 
 struct PlaybackSettingsContent: View {
     @EnvironmentObject private var settings: SettingsStore
+    #if os(iOS)
+    @AppStorage(NovaWatchSnapshot.sharingKey) private var shareWithWatch = false
+    @ObservedObject private var watchProfiles = ViewingProfileStore.shared
+    #endif
 
     private var playerDetail: String {
         #if os(macOS)
@@ -36,6 +40,19 @@ struct PlaybackSettingsContent: View {
                     }.buttonStyle(SettingsRowButtonStyle())
                 )
             ])
+            #if os(iOS)
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                SettingsGroup(header: "Apple Watch", rows: [
+                    AnyView(SettingsToggleRow(icon: "applewatch", color: Theme.Colors.iconSilver,
+                                              title: "Share with Apple Watch", isOn: $shareWithWatch)
+                        .disabled(watchProfiles.profiles.count != 1 || watchProfiles.activeProfile.isKidsProfile)),
+                    AnyView(Text(watchProfiles.profiles.count == 1 && !watchProfiles.activeProfile.isKidsProfile
+                                  ? "Shows up to five recently watched titles on your paired watch."
+                                  : "Apple Watch sharing is paused for children or when Nova has multiple profiles.")
+                        .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.bottom, 8)),
+                ])
+            }
+            #endif
             SettingsGroup(header: "Playback", rows: [
                 AnyView(SettingsToggleRow(icon: "play.circle", color: Theme.Colors.iconSilver,
                                           title: "Resume Playback", isOn: $settings.resumePlaybackEnabled)),

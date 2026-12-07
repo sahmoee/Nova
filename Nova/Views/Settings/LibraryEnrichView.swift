@@ -13,21 +13,11 @@ struct LibraryEnrichView: View {
 private struct LibraryEnrichContent: View {
     @EnvironmentObject private var env: AppEnvironment
     @ObservedObject var enricher: LibraryEnricher
-    @ObservedObject private var chatGPT = ChatGPTSession.shared
-    @AppStorage(AISearchService.providerKey) private var providerRaw = AISearchService.provider.rawValue
-
     @State private var fetchImages = true
     @State private var cleanTitles = true
     @State private var useAI = false
 
-    private var aiIsConfigured: Bool {
-        guard !SafeMode.isOn else { return false }
-        switch AIProvider(rawValue: providerRaw) ?? .local {
-        case .chatGPT: return chatGPT.isConnected
-        case .worker: return AISearchService.workerURL != nil
-        case .local: return false
-        }
-    }
+    private var aiIsConfigured: Bool { AISearchService.isConfigured }
 
     var body: some View {
         ZStack {
@@ -54,7 +44,7 @@ private struct LibraryEnrichContent: View {
 
                     optionCard(title: "Use AI",
                                subtitle: aiIsConfigured
-                                    ? "Use your selected AI provider to suggest cleaner titles for tricky filenames."
+                                    ? "Send changed filenames, without folder paths, to your selected Nova AI service for title suggestions."
                                     : "Set up AI in Settings to enable smarter title cleanup.",
                                systemImage: "sparkles", isOn: $useAI)
                         .disabled(!aiIsConfigured || !cleanTitles)

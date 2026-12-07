@@ -31,9 +31,6 @@ struct WatchStats {
     /// Shows with the most episodes watched, most first (up to three).
     var topShows: [(title: String, episodes: Int)]
 
-    /// Sentinel duration markWatched writes when a title's real length is unknown.
-    private static let unknownDurationSentinel: TimeInterval = 100
-
     static func compute(from items: [MediaItem], now: Date = Date(), calendar: Calendar = .current) -> WatchStats {
         let cal = calendar
         let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now
@@ -56,25 +53,30 @@ struct WatchStats {
             let watched = item.isWatched
             if watched {
                 watchedAllTime += 1
-                if let played = item.lastPlayedDate, played >= monthStart { watchedThisMonth += 1 }
+                if let completed = item.manualWatchedAt ?? item.lastPlayedDate, completed >= monthStart {
+                    watchedThisMonth += 1
+                }
             } else if item.hasResumePoint {
                 inProgress += 1
             }
-            // Completed titles reset their saved position to 0, so they contribute their
-            // full (known) length; in-progress titles contribute how far the viewer got.
-            if watched, let duration = item.duration, duration != unknownDurationSentinel {
-                totalSeconds += duration
-            } else {
-                totalSeconds += item.lastPlayedPosition
+            // A mark is a completion for the library, but contributes no new playback.
+            // Do not infer played minutes from old, ambiguous 100/100 records.
+            if !item.isLegacyAmbiguousPlayback {
+                let measuredFraction = MediaReliabilityPolicy.progress(position: item.lastPlayedPosition, duration: item.duration)
+                if measuredFraction >= 0.9, let duration = item.duration {
+                    totalSeconds += duration
+                } else {
+                    totalSeconds += item.lastPlayedPosition
+                }
             }
 
-            if let dur = item.duration, dur != unknownDurationSentinel {
+            if let dur = item.duration, !item.isLegacyAmbiguousPlayback {
                 let mins = Int(dur / 60)
                 if longest.map({ mins > $0.1 }) ?? true {
                     longest = (item.seriesTitle ?? item.title, mins)
                 }
             }
-            if let played = item.lastPlayedDate {
+            if let played = item.lastPlayedDate, !item.isLegacyAmbiguousPlayback {
                 if recent.map({ played > $0.1 }) ?? true {
                     recent = (item.seriesTitle ?? item.title, played)
                 }
@@ -97,7 +99,8 @@ struct WatchStats {
         let sevenDays: [(day: Date, count: Int)] = (0..<7).reversed().compactMap { offset in
             guard let day = cal.date(byAdding: .day, value: -offset, to: today) else { return nil }
             let count = items.filter { item in
-                item.sourceType != .liveTV && item.lastPlayedDate.map { cal.isDate($0, inSameDayAs: day) } == true
+                item.sourceType != .liveTV && !item.isLegacyAmbiguousPlayback
+                    && item.lastPlayedDate.map { cal.isDate($0, inSameDayAs: day) } == true
             }.count
             return (day, count)
         }

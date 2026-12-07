@@ -21,11 +21,17 @@ struct MediaItem: Identifiable, Codable, Hashable, Sendable {
     var lastPlayedPosition: TimeInterval
     var addedDate: Date
     var lastPlayedDate: Date?
+    /// An explicit library action, not a measured playback event.
+    var manualWatchedAt: Date? = nil
+    /// Older builds wrote 100/100 for an unknown-length manual completion. That
+    /// encoding is indistinguishable from an old real 100-second checkpoint.
+    var isLegacyAmbiguousPlayback = false
     /// Per-title watch-state revision, including explicit resets with no played date.
     var playbackRevision: TimeInterval? = nil
 
     var playbackFreshness: TimeInterval {
-        max(playbackRevision ?? 0, lastPlayedDate?.timeIntervalSince1970 ?? 0)
+        max(playbackRevision ?? 0, lastPlayedDate?.timeIntervalSince1970 ?? 0,
+            manualWatchedAt?.timeIntervalSince1970 ?? 0)
     }
     var isFavorite: Bool
     var legalAccessConfirmed: Bool
@@ -142,6 +148,9 @@ struct MediaItem: Identifiable, Codable, Hashable, Sendable {
         lastPlayedPosition = MediaReliabilityPolicy.validPosition(try c.decodeIfPresent(TimeInterval.self, forKey: .lastPlayedPosition) ?? 0)
         addedDate = try c.decodeIfPresent(Date.self, forKey: .addedDate) ?? Date()
         lastPlayedDate = try c.decodeIfPresent(Date.self, forKey: .lastPlayedDate)
+        manualWatchedAt = try c.decodeIfPresent(Date.self, forKey: .manualWatchedAt)
+        isLegacyAmbiguousPlayback = try c.decodeIfPresent(Bool.self, forKey: .isLegacyAmbiguousPlayback)
+            ?? Self.matchesLegacyWatchSentinel(position: lastPlayedPosition, duration: duration, date: lastPlayedDate)
         playbackRevision = try c.decodeIfPresent(TimeInterval.self, forKey: .playbackRevision)
             .flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
@@ -161,9 +170,43 @@ struct MediaItem: Identifiable, Codable, Hashable, Sendable {
 
     // MARK: - Derived helpers
 
-    /// Fraction watched, 0...1, based on saved position and known duration.
+    static func matchesLegacyWatchSentinel(position: TimeInterval, duration: TimeInterval?, date: Date?) -> Bool {
+        position == 100 && duration == 100 && date != nil
+    }
+
+    mutating func clearWatchState() {
+        lastPlayedPosition = 0
+        lastPlayedDate = nil
+        manualWatchedAt = nil
+        // Keep any old ambiguous duration intact but unusable as measured time
+        // until a real playback checkpoint replaces it.
+    }
+
+    /// Records a player checkpoint, keeping a genuine terminal duration without
+    /// making it resumable. A real replay takes over from manual completion.
+    @discardableResult
+    mutating func recordPlayback(position: TimeInterval, duration newDuration: TimeInterval?, at date: Date) -> Bool {
+        manualWatchedAt = nil
+        if isLegacyAmbiguousPlayback {
+            duration = nil
+            isLegacyAmbiguousPlayback = false
+        }
+        duration = MediaReliabilityPolicy.validDuration(newDuration) ?? MediaReliabilityPolicy.validDuration(duration)
+        let reachedEnd = duration.map { position >= max($0 - 0.75, 0) } ?? false
+        lastPlayedPosition = reachedEnd ? (duration ?? position) : position
+        lastPlayedDate = date
+        return reachedEnd
+    }
+
+    func hasDifferentWatchState(from other: Self) -> Bool {
+        lastPlayedDate != other.lastPlayedDate || lastPlayedPosition != other.lastPlayedPosition
+            || manualWatchedAt != other.manualWatchedAt || isLegacyAmbiguousPlayback != other.isLegacyAmbiguousPlayback
+    }
+
+    /// Fraction watched, 0...1, from measured progress or explicit completion.
     var progressFraction: Double {
-        MediaReliabilityPolicy.progress(position: lastPlayedPosition, duration: duration)
+        if manualWatchedAt != nil { return 1 }
+        return MediaReliabilityPolicy.progress(position: lastPlayedPosition, duration: duration)
     }
 
     /// True once the item is at least 90% complete.
@@ -174,7 +217,7 @@ struct MediaItem: Identifiable, Codable, Hashable, Sendable {
     /// True if there's a meaningful saved checkpoint. Resume remains available even
     /// past the conventional 90% "watched" threshold and disappears only at the end.
     var hasResumePoint: Bool {
-        MediaReliabilityPolicy.canResume(position: lastPlayedPosition, duration: duration, isLive: sourceType == .liveTV)
+        manualWatchedAt == nil && MediaReliabilityPolicy.canResume(position: lastPlayedPosition, duration: duration, isLive: sourceType == .liveTV)
     }
 
     /// Convenience subtitle line built from whatever metadata exists.

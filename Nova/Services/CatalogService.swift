@@ -261,8 +261,7 @@ final class CatalogService: ObservableObject {
 
     /// Resolves a chosen stream into a fully-formed MediaItem ready for the player,
     /// attaching metadata, subtitles, and skip segments.
-    /// Sends a lightweight HEAD (falling back to a tiny ranged GET) to confirm the
-    /// resolved link is live and is real media, not an expired-link error slate.
+    /// Uses a ranged request to catch definite HTTP unavailability before playback.
     /// Throws StreamResolveError.expiredLink when the link is dead so callers can
     /// fail over to another stream. Only checks http(s) URLs; local and SMB URLs pass
     /// through untouched.
@@ -277,24 +276,12 @@ final class CatalogService: ObservableObject {
             let (_, response) = try await AppNetworking.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { return }
 
-            // Dead/expired links usually answer 401/403/404/410 or a 5xx.
-            if [401, 403, 404, 410].contains(http.statusCode) || http.statusCode >= 500 {
+            // Temporary provider/server failures shouldn't blacklist a playable link.
+            if [401, 403, 404, 410].contains(http.statusCode) {
                 throw StreamResolveError.expiredLink
             }
-
-            // The ElfHosted-style "Link expired" slate is a very small MP4 served as
-            // video. If the server reports a content length and it is implausibly
-            // small for real media, treat it as an expired link too.
-            let type = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            let rangeLen = http.value(forHTTPHeaderField: "Content-Range")?
-                .split(separator: "/").last.map(String.init)
-            let lenStr = rangeLen ?? http.value(forHTTPHeaderField: "Content-Length")
-            if let lenStr,
-               let total = Int64(lenStr.trimmingCharacters(in: .whitespaces)),
-               total > 0, total < 3_000_000,          // under ~3 MB
-               (type.contains("video") || type.contains("mp4") || type.contains("octet-stream")) {
-                throw StreamResolveError.expiredLink
-            }
+            // A short legitimate video is not an error. The in-app player checks
+            // the already decoded frames of short remote clips for explicit notices.
         } catch let error as StreamResolveError {
             throw error
         } catch {

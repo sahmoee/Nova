@@ -40,6 +40,15 @@ enum OmniStyle {
     /// Hero height once focus moves into the rows below it.
     static let heroCollapsedFraction: CGFloat = 0.42
 
+    static func homeHeroHeight(in pageHeight: CGFloat, platform: NovaPlatform, collapsed: Bool) -> CGFloat {
+        switch platform {
+        case .appleTV: pageHeight * (collapsed ? heroCollapsedFraction : heroHeightFraction)
+        case .mac: max(285, pageHeight * 0.68)
+        case .iPad: max(460, pageHeight * 0.62)
+        case .iPhone: max(420, pageHeight * 0.6)
+        }
+    }
+
     // MARK: Card sizes
 
     static func posterWidth(_ size: OmniPosterSize) -> CGFloat {

@@ -23,6 +23,7 @@ enum SMBError: LocalizedError {
     case authenticationFailed
     case passwordMissing
     case hostUnreachable
+    case nameResolutionFailed
     case loopbackHost
     case pathNotFound
     case streamingUnavailable
@@ -33,6 +34,7 @@ enum SMBError: LocalizedError {
         case .notConnected:         return "Not connected to the SMB share."
         case .authenticationFailed: return "Sign-in was rejected. Use your computer account's user name (often your short name, like the one shown on your Mac login) and its exact password. For a Mac, make sure that account is allowed to share files."
         case .passwordMissing:      return "No saved password was found. Check the share’s credentials and Keychain access."
+        case .nameResolutionFailed: return "This device couldn’t resolve the server name."
         case .hostUnreachable:      return "Couldn't reach the SMB server. Check the name or IP and that the share is online."
         case .loopbackHost:         return "This share points to 127.0.0.1 (this device). Use your computer's network name (e.g. mycomputer.local) or its LAN IP address (e.g. 192.168.1.20) instead."
         case .pathNotFound:         return "That folder couldn't be found on the share."

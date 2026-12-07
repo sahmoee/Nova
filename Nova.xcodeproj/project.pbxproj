@@ -7,6 +7,15 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		5A7C42000000000000000001 = { isa = PBXBuildFile; fileRef = 5A7C42000000000000000006;  };
+		5A7C42000000000000000002 = { isa = PBXBuildFile; fileRef = 5A7C42000000000000000006;  };
+		5A7C42000000000000000003 = { isa = PBXBuildFile; fileRef = 5A7C42000000000000000007;  };
+		5A7C42000000000000000004 = { isa = PBXBuildFile; fileRef = 5A7C42000000000000000008;  };
+		5A7C42000000000000000005 = { isa = PBXBuildFile; fileRef = 5A7C42000000000000000009; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		5A7C42000000000000000013 = { isa = PBXBuildFile; fileRef = 5A7C42000000000000000012;  };
+		5B4D01F646C7463E9EF4B0C1 /* SystemNowPlaying.swift in Sources */ = {isa = PBXBuildFile; fileRef = B413DE669256BDC9B15ABB31 /* SystemNowPlaying.swift */; };
+		880AC94F3D56BD9AA6D9E6BB /* SystemNowPlaying.swift in Sources */ = {isa = PBXBuildFile; fileRef = B413DE669256BDC9B15ABB31 /* SystemNowPlaying.swift */; };
+		015E6A86320293C7120FDED6 /* SystemNowPlaying.swift in Sources */ = {isa = PBXBuildFile; fileRef = B413DE669256BDC9B15ABB31 /* SystemNowPlaying.swift */; };
 		A57A7A000000000000000008 /* TopShelfProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = A57A7A000000000000000003 /* TopShelfProvider.swift */; };
 		A57A7A000000000000000009 /* TopShelfPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A57A7A000000000000000004 /* TopShelfPolicy.swift */; };
 		A57A7A00000000000000000A /* TopShelfPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A57A7A000000000000000004 /* TopShelfPolicy.swift */; };
@@ -712,6 +721,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		5A7C4200000000000000000C = { isa = PBXContainerItemProxy; containerPortal = 174A093B2797EF63BBAFD724; proxyType = 1; remoteGlobalIDString = 5A7C4200000000000000000E; remoteInfo = "Nova-watchOS"; };
 		A57A7A00000000000000000F /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 174A093B2797EF63BBAFD724 /* Project object */;
@@ -736,6 +746,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
+		5A7C4200000000000000000B = { isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = "$(CONTENTS_FOLDER_PATH)/Watch"; dstSubfolderSpec = 16; files = (5A7C42000000000000000005); name = "Embed Watch App"; runOnlyForDeploymentPostprocessing = 0; };
 		A57A7A00000000000000000E /* Embed Top Shelf Extension */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
@@ -794,6 +805,12 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		5A7C42000000000000000006 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NovaWatchSnapshot.swift; sourceTree = "<group>"; };
+		5A7C42000000000000000007 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NovaWatchPhoneBridge.swift; sourceTree = "<group>"; };
+		5A7C42000000000000000008 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NovaWatchApp.swift; sourceTree = "<group>"; };
+		5A7C42000000000000000009 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NovaWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		5A7C42000000000000000012 = { isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B413DE669256BDC9B15ABB31 /* SystemNowPlaying.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SystemNowPlaying.swift"; sourceTree = "<group>"; };
 		A57A7A000000000000000002 /* NovaTopShelf.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NovaTopShelf.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A57A7A000000000000000003 /* TopShelfProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TopShelfProvider.swift; sourceTree = "<group>"; };
 		A57A7A000000000000000004 /* TopShelfPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TopShelfPolicy.swift; sourceTree = "<group>"; };
@@ -1077,6 +1094,7 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		5A7C42000000000000000015 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		25B3589A1BE4D6D60DCBB9A0 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -1129,6 +1147,7 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		5A7C4200000000000000000A = { isa = PBXGroup; children = (5A7C42000000000000000006, 5A7C42000000000000000007, 5A7C42000000000000000008, 5A7C42000000000000000012); path = NovaWatch; sourceTree = "<group>"; };
 		A57A7A000000000000000007 /* NovaTopShelf */ = {
 			isa = PBXGroup;
 			children = (
@@ -1303,6 +1322,7 @@
 			isa = PBXGroup;
 			children = (
 				2D9D32517F4A99A04FA76A0E /* Nova-tvOS.app */,
+				5A7C42000000000000000009 /* NovaWatch.app */,
 				47F79402BB28EE3F82626E35 /* Nova.app */,
 				6235289D4C72E727ABA1075A /* Nova.app */,
 				7B36E4AC2FF4425300D796FA /* NovaWidgetsExtension.appex */,
@@ -1316,6 +1336,7 @@
 			isa = PBXGroup;
 			children = (
 				7B36E4C12FF443C000D796FA /* NovaWidgetsExtension.entitlements */,
+				5A7C4200000000000000000A /* NovaWatch */,
 				F916426229C31403C0DE7849 /* Nova */,
 				A57A00000000000000000001 /* Tests */,
 				7B36E4AF2FF4425300D796FA /* NovaWidgets */,
@@ -1344,6 +1365,7 @@
 		CA29AAA3CEF0A0E92D0DC705 /* Services */ = {
 			isa = PBXGroup;
 			children = (
+				B413DE669256BDC9B15ABB31 /* SystemNowPlaying.swift */,
 				58E7F1D308126EADE89284D3 /* SubtitleSelectionPolicy.swift */,
 				1820C4156ED3903D1DAEBC8F /* ArtworkCachePolicy.swift */,
 				62D13076AC9A479393DAFB28 /* LibraryMutationPolicy.swift */,
@@ -1552,6 +1574,7 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		5A7C4200000000000000000E = { isa = PBXNativeTarget; buildConfigurationList = 5A7C4200000000000000000F; buildPhases = (5A7C42000000000000000014, 5A7C42000000000000000015, 5A7C42000000000000000016, 5A7C42000000000000000017); buildRules = (); dependencies = (); name = "Nova-watchOS"; productName = NovaWatch; productReference = 5A7C42000000000000000009; productType = "com.apple.product-type.application"; };
 		A57A7A000000000000000001 /* NovaTopShelf */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = A57A7A000000000000000013 /* Build configuration list for PBXNativeTarget "NovaTopShelf" */;
@@ -1624,11 +1647,13 @@
 				4CDD5F6FBD6C73265BC9B997 /* Resources */,
 				543C2523516713CBB701FD05 /* Embed Frameworks */,
 				7B36E4A32FF440F200D796FA /* Embed Foundation Extensions */,
+				5A7C4200000000000000000B /* Embed Watch App */,
 				51414255494C440000000003 /* Stamp QA build number */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				5A7C4200000000000000000D /* Nova-watchOS */,
 				7B36E4BA2FF4425500D796FA /* PBXTargetDependency */,
 			);
 			name = "Nova-iOS";
@@ -1739,6 +1764,7 @@
 			targets = (
 				4DCF8737B17BB9BA373F67F4 /* Nova-tvOS */,
 				A57A7A000000000000000001 /* NovaTopShelf */,
+				5A7C4200000000000000000E /* Nova-watchOS */,
 				97119EBDC41CCAA9F66844E0 /* Nova-iOS */,
 				C04F1A771C195D96E1560166 /* Nova-macOS */,
 				7B36E4AB2FF4425300D796FA /* NovaWidgetsExtension */,
@@ -1748,6 +1774,7 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		5A7C42000000000000000016 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (5A7C42000000000000000013); runOnlyForDeploymentPostprocessing = 0; };
 		4CDD5F6FBD6C73265BC9B997 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -1792,6 +1819,25 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		5A7C42000000000000000017 /* Stamp QA build number */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+				"$(PROJECT_TEMP_DIR)/qa-build-number",
+				"$(SRCROOT)/scripts/qa_build_number.py",
+			);
+			name = "Stamp QA build number";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/usr/bin/python3 \"$SRCROOT/scripts/qa_build_number.py\" --stamp-product \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\" --reservation-dir \"$PROJECT_TEMP_DIR\"\n";
+			showEnvVarsInLog = 0;
+		};
 		51414255494C440000000001 /* Stamp QA build number */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -1909,6 +1955,7 @@
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		5A7C42000000000000000014 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (5A7C42000000000000000002, 5A7C42000000000000000004); runOnlyForDeploymentPostprocessing = 0; };
 		A57A7A00000000000000000C /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -1938,6 +1985,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				880AC94F3D56BD9AA6D9E6BB /* SystemNowPlaying.swift in Sources */,
 				A57A7A00000000000000000A /* TopShelfPolicy.swift in Sources */,
 				C0DE5A000000000000000001 /* BookmarkStore.swift in Sources */,
 				C0DE5A000000000000000002 /* SleepTimer.swift in Sources */,
@@ -2166,6 +2214,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				5A7C42000000000000000001 /* NovaWatchSnapshot.swift in Sources */,
+				5A7C42000000000000000003 /* NovaWatchPhoneBridge.swift in Sources */,
+				015E6A86320293C7120FDED6 /* SystemNowPlaying.swift in Sources */,
 				6CE1270B68EEBBF68DE2DE41 /* LiveActivity.swift in Sources */,
 				5AA50695780E89590C542D8D /* BookmarkStore.swift in Sources */,
 				9331525F232645F2B17781C9 /* PositionSync.swift in Sources */,
@@ -2399,6 +2450,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				5B4D01F646C7463E9EF4B0C1 /* SystemNowPlaying.swift in Sources */,
 				19514B855D358FAACCF87772 /* LiveActivity.swift in Sources */,
 				973D54E17EA0EB19C6623FA0 /* BookmarkStore.swift in Sources */,
 				CAFB5C4AF63EDD6BA7731F7B /* PositionSync.swift in Sources */,
@@ -2631,6 +2683,7 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		5A7C4200000000000000000D = { isa = PBXTargetDependency; target = 5A7C4200000000000000000E; targetProxy = 5A7C4200000000000000000C; };
 		A57A7A000000000000000010 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = A57A7A000000000000000001 /* NovaTopShelf */;
@@ -2650,6 +2703,42 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		5A7C42000000000000000010 = { isa = XCBuildConfiguration; buildSettings = { ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+CODE_SIGN_STYLE = Automatic;
+CURRENT_PROJECT_VERSION = 520;
+DEVELOPMENT_TEAM = 5DV5N49VG8;
+GENERATE_INFOPLIST_FILE = YES;
+INFOPLIST_KEY_CFBundleDisplayName = Nova;
+INFOPLIST_KEY_WKApplication = YES;
+INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.nova.app.ios;
+INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp = NO;
+MARKETING_VERSION = 1.7;
+PRODUCT_BUNDLE_IDENTIFIER = com.nova.app.ios.watchkitapp;
+PRODUCT_NAME = NovaWatch;
+SDKROOT = watchos;
+SKIP_INSTALL = YES;
+SUPPORTED_PLATFORMS = "watchos watchsimulator";
+SWIFT_VERSION = 6.0;
+TARGETED_DEVICE_FAMILY = 4;
+WATCHOS_DEPLOYMENT_TARGET = 11.0; }; name = Debug; };
+		5A7C42000000000000000011 = { isa = XCBuildConfiguration; buildSettings = { ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+CODE_SIGN_STYLE = Automatic;
+CURRENT_PROJECT_VERSION = 520;
+DEVELOPMENT_TEAM = 5DV5N49VG8;
+GENERATE_INFOPLIST_FILE = YES;
+INFOPLIST_KEY_CFBundleDisplayName = Nova;
+INFOPLIST_KEY_WKApplication = YES;
+INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.nova.app.ios;
+INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp = NO;
+MARKETING_VERSION = 1.7;
+PRODUCT_BUNDLE_IDENTIFIER = com.nova.app.ios.watchkitapp;
+PRODUCT_NAME = NovaWatch;
+SDKROOT = watchos;
+SKIP_INSTALL = YES;
+SUPPORTED_PLATFORMS = "watchos watchsimulator";
+SWIFT_VERSION = 6.0;
+TARGETED_DEVICE_FAMILY = 4;
+WATCHOS_DEPLOYMENT_TARGET = 11.0; }; name = Release; };
 		A57A7A000000000000000011 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -3122,6 +3211,7 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		5A7C4200000000000000000F = { isa = XCConfigurationList; buildConfigurations = (5A7C42000000000000000010, 5A7C42000000000000000011); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		A57A7A000000000000000013 /* Build configuration list for PBXNativeTarget "NovaTopShelf" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

@@ -20,7 +20,7 @@ struct AISearchSettingsView: View {
     @State private var showingAdvanced = false
 
     private var isHosted: Bool {
-        AISearchService.workerURL?.absoluteString == NovaWorkerConfiguration.defaultBaseURL
+        AISearchService.workerURL.absoluteString == NovaWorkerConfiguration.defaultBaseURL
     }
 
     private var isAISelected: Bool { providerRaw == AIProvider.worker.rawValue }

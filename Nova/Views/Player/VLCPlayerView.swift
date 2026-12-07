@@ -21,6 +21,8 @@ struct VLCPlayerView: View {
     var series: CatalogItem?
     /// Called when the stream link itself is dead so the picker can fail over.
     var onStreamExpired: (() -> Void)?
+    var onSourceRejected: ((String) -> Void)?
+    var onSourceVerified: (() -> Void)?
     /// When true (from the minimized Now Playing bar), skip the Resume/Start Over
     /// prompt and continue the same stream at the saved position with no prompt.
     var autoResume: Bool = false
@@ -82,24 +84,21 @@ struct VLCPlayerView: View {
 
     init(item: MediaItem, series: CatalogItem? = nil,
          onStreamExpired: (() -> Void)? = nil, autoResume: Bool = false,
-         onTryOtherEngine: ((_ automatic: Bool) -> Bool)? = nil) {
+         onTryOtherEngine: ((_ automatic: Bool) -> Bool)? = nil,
+         onSourceRejected: ((String) -> Void)? = nil, onSourceVerified: (() -> Void)? = nil) {
         self.item = item
         self.series = series
         self.onStreamExpired = onStreamExpired
         self.autoResume = autoResume
         self.onTryOtherEngine = onTryOtherEngine
+        self.onSourceRejected = onSourceRejected
+        self.onSourceVerified = onSourceVerified
         _model = StateObject(wrappedValue: VLCPlayerModel(item: item))
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            #if os(macOS)
-            // The drawable must already be in the window before libVLC opens
-            // its video output. Keep it mounted through loading and retries.
-            videoSurface
-                .allowsHitTesting(false)
-            #endif
 
             switch model.state {
             case .loading:
@@ -109,9 +108,7 @@ struct VLCPlayerView: View {
                     dismiss()
                 }
             case .ready:
-                #if !os(macOS)
                 videoSurface
-                #endif
                 #if os(iOS)
                 // UIKit gesture surface, BENEATH the controls so button taps land
                 // first. Tap toggles controls; a horizontal drag scrubs the timeline
@@ -240,14 +237,6 @@ struct VLCPlayerView: View {
                     }
             }
         }
-        #if os(macOS)
-        .onContinuousHover { phase in
-            if case .active = phase, model.state == .ready { revealControls() }
-        }
-        .onChange(of: model.state) { _, state in
-            if state == .ready { revealControls() }
-        }
-        #endif
         .onAppear {
             model.configure(progressStore: progress,
                             settings: settings,
@@ -287,7 +276,13 @@ struct VLCPlayerView: View {
                 withAnimation(.easeIn(duration: 0.2)) { showBufferingBadge = true }
             }
         }
+        .onChange(of: model.state) { _, state in
+            guard case .failed(let message) = state else { return }
+            let reason = PlaybackFailureReason.classify(message)
+            if reason == .expiredURL || reason == .noStream { onSourceRejected?(reason.message) }
+        }
         .onChange(of: model.isPlaying) { _, playing in
+            if playing, model.state == .ready { onSourceVerified?() }
             // Paused playback keeps its controls; hiding resumes once playing again.
             if playing {
                 if controlsVisible { scheduleHideControls() }
@@ -500,29 +495,14 @@ struct VLCPlayerView: View {
         #if canImport(VLCKitSPM)
         // "Fill" zooms the surface slightly to crop letterboxing; "fit" shows it whole.
         // Done at the view layer so it never touches fragile VLCKit KVC keys.
-        #if os(macOS)
-        VLCVideoSurface(player: model.mediaPlayer) {
-            guard hasStarted, resumePromptPosition == nil, model.state == .loading else { return }
-            model.start()
-        }
-        .modifier(VLCVideoSurfaceLayout(fillScreen: model.fillScreen))
-        #else
         VLCVideoSurface(player: model.mediaPlayer)
-            .modifier(VLCVideoSurfaceLayout(fillScreen: model.fillScreen))
-        #endif
+            .scaleEffect(model.fillScreen ? 1.18 : 1.0)
+            .ignoresSafeArea()
+            .clipped()
+            .animation(.easeInOut(duration: 0.2), value: model.fillScreen)
         #else
         Color.black.ignoresSafeArea()
         #endif
-    }
-
-    private struct VLCVideoSurfaceLayout: ViewModifier {
-        let fillScreen: Bool
-        func body(content: Content) -> some View {
-            content.scaleEffect(fillScreen ? 1.18 : 1.0)
-                .ignoresSafeArea()
-                .clipped()
-                .animation(.easeInOut(duration: 0.2), value: fillScreen)
-        }
     }
 
     // MARK: - Overlay
@@ -976,6 +956,31 @@ struct VLCPlayerView: View {
                     Text("Subtitle Timing")
                 } footer: {
                     Text("Adjust when subtitles appear. Nova remembers the offset for this title.")
+                }
+
+                Section {
+                    HStack(spacing: Theme.Spacing.md) {
+                        Button { model.audioDelay = max(AudioSyncMemory.range.lowerBound, model.audioDelay - 0.05) } label: {
+                            Label("Earlier", systemImage: "minus").padding(Theme.Spacing.sm)
+                        }
+                        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                        .accessibilityLabel("Play sound earlier")
+                        Text(String(format: abs(model.audioDelay) < 0.001 ? "0.00 s" : "%+.2f s", model.audioDelay))
+                            .monospacedDigit().frame(minWidth: 80)
+                            .accessibilityLabel("Audio offset")
+                        Button { model.audioDelay = min(AudioSyncMemory.range.upperBound, model.audioDelay + 0.05) } label: {
+                            Label("Later", systemImage: "plus").padding(Theme.Spacing.sm)
+                        }
+                        .buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                        .accessibilityLabel("Play sound later")
+                        if model.audioDelay != 0 {
+                            Button("Reset") { model.audioDelay = 0 }.buttonStyle(NovaChipButtonStyle(providesSurface: true))
+                        }
+                    }
+                } header: {
+                    Text("Audio Sync")
+                } footer: {
+                    Text("Fix sound that runs ahead of or behind the picture. Nova remembers this for the title.")
                 }
 
                 if !model.audioTracks.isEmpty {
@@ -1492,33 +1497,17 @@ import AppKit
 /// Hosts the VLC media player's video output in an NSView on the native Mac app.
 struct VLCVideoSurface: NSViewRepresentable {
     let player: VLCMediaPlayer
-    let onAttached: () -> Void
 
-    final class Drawable: VLCVideoView {
-        var onWindowAttachment: (() -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard window != nil else { return }
-            // Don't change SwiftUI state during the representable update.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.window != nil else { return }
-                self.onWindowAttachment?()
-            }
-        }
-    }
-
-    func makeNSView(context: Context) -> Drawable {
-        let view = Drawable()
-        view.backColor = .black
-        view.onWindowAttachment = onAttached
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
         player.drawable = view
         return view
     }
 
-    func updateNSView(_ nsView: Drawable, context: Context) {
-        nsView.onWindowAttachment = onAttached
-        if player.drawable as? Drawable !== nsView { player.drawable = nsView }
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if player.drawable == nil { player.drawable = nsView }
     }
 }
 #endif

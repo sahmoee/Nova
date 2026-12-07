@@ -8,8 +8,10 @@
 //
 
 import SwiftUI
-#if os(iOS)
+#if os(iOS) || os(macOS)
 import UniformTypeIdentifiers
+#endif
+#if os(iOS)
 import ZIPFoundation
 #endif
 #if os(iOS)
@@ -30,9 +32,14 @@ struct AddonsView: View {
     @State private var selectedCategory: String?
     @State private var editingAddon: InstalledAddon?
     @State private var pendingRemoval: InstalledAddon?
+    @State private var pendingCredentialRevocation: InstalledAddon?
+    #if os(iOS) || os(macOS)
+    @State private var showAddonImporter = false
+    @State private var importingProtectedBackup = false
+    @State private var protectedBackup: ProtectedBackupSheet.Mode?
+    #endif
     #if os(iOS)
     @State private var showExporter = false
-    @State private var showImporter = false
     @State private var exportDoc: AddonExportDocument?
     @State private var isRefreshingManifests = false
     @State private var qrAddon: InstalledAddon?
@@ -94,6 +101,11 @@ struct AddonsView: View {
                                     }
                                 }
                                 #endif
+                                if addon.requiresConfiguredURL && store.configuredEndpointForProtectedExport(addon) != nil {
+                                    Button(role: .destructive) {
+                                        pendingCredentialRevocation = addon
+                                    } label: { Label("Revoke Nova Access", systemImage: "key.slash") }
+                                }
                                 Button {
                                     editingAddon = addon
                                 } label: {
@@ -175,21 +187,73 @@ struct AddonsView: View {
             AddonMetadataEditor(addon: addon)
         }
         .confirmationDialog(
-            pendingRemoval.map { "Remove \($0.name)?" } ?? "Remove Addon?",
+            pendingCredentialRevocation != nil
+                ? "Revoke Nova access?"
+                : pendingRemoval.map { "Remove \($0.name)?" } ?? "Remove Add-on?",
             isPresented: Binding(
-                get: { pendingRemoval != nil },
-                set: { if !$0 { pendingRemoval = nil } }
+                get: { pendingRemoval != nil || pendingCredentialRevocation != nil },
+                set: { if !$0 { clearAddonConfirmation() } }
             ),
             titleVisibility: .visible
         ) {
-            Button("Remove Addon", role: .destructive) {
-                if let addon = pendingRemoval { store.remove(addon) }
-                pendingRemoval = nil
+            if pendingCredentialRevocation != nil {
+                Button("Revoke Nova Access", role: .destructive) {
+                    if let addon = pendingCredentialRevocation {
+                        do {
+                            try store.revokeConfiguredCredential(for: addon)
+                            ToastCenter.shared.show("Nova access revoked")
+                        } catch {
+                            ToastCenter.shared.show("Couldn't complete revocation", systemImage: "exclamationmark.triangle.fill", isError: true)
+                        }
+                    }
+                    clearAddonConfirmation()
+                }
+            } else {
+                Button("Remove Add-on", role: .destructive) {
+                    if let addon = pendingRemoval { store.remove(addon) }
+                    clearAddonConfirmation()
+                }
             }
-            Button("Cancel", role: .cancel) { pendingRemoval = nil }
+            Button("Cancel", role: .cancel) { clearAddonConfirmation() }
         } message: {
-            Text("You can undo immediately after removal.")
+            if pendingCredentialRevocation != nil {
+                Text("This invalidates Nova's saved connection, not the provider key. Change the key at the provider to stop access from backup copies or active provider sessions.")
+            } else {
+                Text("You can undo immediately after removal.")
+            }
         }
+        #if os(iOS) || os(macOS)
+        .sheet(item: $protectedBackup) { mode in
+            ProtectedBackupSheet(mode: mode, store: store)
+        }
+        .fileImporter(isPresented: $showAddonImporter, allowedContentTypes: [.json]) { result in
+            if case .success(let url) = result {
+                let isProtected = importingProtectedBackup
+                Task { @MainActor in
+                    do {
+                        let data = try await Task.detached(priority: .userInitiated) {
+                            let accessed = url.startAccessingSecurityScopedResource()
+                            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                            let properties = try url.resourceValues(forKeys: [.isRegularFileKey])
+                            guard properties.isRegularFile == true else { throw ProtectedAddonBackup.Failure.malformed }
+                            let handle = try FileHandle(forReadingFrom: url)
+                            defer { try? handle.close() }
+                            let data = try handle.read(upToCount: ProtectedAddonBackup.maximumFileBytes + 1) ?? Data()
+                            guard data.count <= ProtectedAddonBackup.maximumFileBytes else { throw ProtectedAddonBackup.Failure.malformed }
+                            return data
+                        }.value
+                        if isProtected {
+                            protectedBackup = .restore(data)
+                        } else {
+                            _ = await store.importData(data)
+                        }
+                    } catch {
+                        ToastCenter.shared.show("Couldn't open the add-on backup", systemImage: "exclamationmark.triangle.fill", isError: true)
+                    }
+                }
+            }
+        }
+        #endif
         .safeAreaInset(edge: .bottom) {
             if let removed = store.lastRemoved {
                 HStack {
@@ -209,19 +273,12 @@ struct AddonsView: View {
                       document: exportDoc,
                       contentType: .json,
                       defaultFilename: "Nova-Addons") { _ in }
-        .fileImporter(isPresented: $showImporter,
-                      allowedContentTypes: [.json]) { result in
-            if case .success(let url) = result {
-                Task {
-                    let ok = url.startAccessingSecurityScopedResource()
-                    defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                    if let data = try? Data(contentsOf: url) {
-                        _ = await store.importData(data)
-                    }
-                }
-            }
-        }
         #endif
+    }
+
+    private func clearAddonConfirmation() {
+        pendingRemoval = nil
+        pendingCredentialRevocation = nil
     }
 
     @ViewBuilder
@@ -304,20 +361,36 @@ struct AddonsView: View {
         }
         .frame(maxWidth: Theme.isCompact ? .infinity : 200)
 
-        if !store.addons.isEmpty {
+        if !store.addons.isEmpty || Self.supportsAddonFiles {
             Menu {
-                Button { runHealthCheck() } label: {
-                    Label(isChecking ? "Checking Health…" : "Check Health", systemImage: "stethoscope")
+                if !store.addons.isEmpty {
+                    Button { runHealthCheck() } label: {
+                        Label(isChecking ? "Checking Health…" : "Check Health", systemImage: "stethoscope")
+                    }
                 }
+                #if os(iOS) || os(macOS)
+                Button { protectedBackup = .export } label: {
+                    Label("Export Protected Family Backup", systemImage: "lock.doc")
+                }
+                .disabled(store.addons.isEmpty)
+                Button {
+                    importingProtectedBackup = true
+                    showAddonImporter = true
+                } label: {
+                    Label("Import Protected Family Backup", systemImage: "lock.open")
+                }
+                #endif
                 #if os(iOS)
                         Button {
                             if let data = try? store.exportData() {
                                 exportDoc = AddonExportDocument(data: data)
                                 showExporter = true
                             }
-                        } label: { Label("Export Addons", systemImage: "square.and.arrow.up") }
+                        } label: { Label("Export Addons Without Credentials", systemImage: "square.and.arrow.up") }
+                        .disabled(store.addons.isEmpty)
                         Button {
-                            showImporter = true
+                            importingProtectedBackup = false
+                            showAddonImporter = true
                         } label: { Label("Import Addons", systemImage: "square.and.arrow.down") }
                         Divider()
                         Button {
@@ -339,6 +412,14 @@ struct AddonsView: View {
     }
 
 
+    private static var supportsAddonFiles: Bool {
+        #if os(iOS) || os(macOS)
+        true
+        #else
+        false
+        #endif
+    }
+
     /// Category options offered in the context menu: any categories already in use
     /// plus a few sensible defaults, deduplicated and sorted.
     private func categorySuggestions(for addon: InstalledAddon) -> [String] {
@@ -358,7 +439,7 @@ struct AddonsView: View {
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
                 ToastCenter.shared.show("\(addon.name): OK · \(ms) ms")
             } catch {
-                ToastCenter.shared.show("\(addon.name) failed: \(error.localizedDescription)",
+                ToastCenter.shared.show("Couldn't reach \(addon.name). Check its setup and try again.",
                                         systemImage: "exclamationmark.triangle.fill", isError: true)
             }
         }
@@ -451,6 +532,16 @@ struct AddonsView: View {
 
     private func addonDetails(_ addon: InstalledAddon) -> some View {
         VStack(alignment: .leading, spacing: 4) {
+            if let lastUse = store.lastConfiguredUse(for: addon) {
+                HStack(spacing: 5) {
+                    Image(systemName: "key")
+                    Text("Credential last used on this device:")
+                    Text(lastUse, style: .relative)
+                }
+                .font(.appFont(13))
+                .foregroundStyle(Theme.Colors.textSecondary)
+                .accessibilityElement(children: .combine)
+            }
             HStack(spacing: Theme.Spacing.sm) {
                 Text(addon.name)
                     .font(.appFont(21, weight: .semibold))
@@ -670,7 +761,7 @@ private struct KodiCompatibilityView: View {
 
     private func packageRow(_ package: KodiAddonPackage) -> some View {
         HStack(alignment: .top, spacing: Theme.Spacing.md) {
-            AsyncImage(url: package.iconURL) { image in
+            CachedAsyncImage(url: package.iconURL, maxPixel: 144) { image in
                 image.resizable().scaledToFit()
             } placeholder: {
                 Image(systemName: "puzzlepiece.extension.fill")
@@ -1107,7 +1198,7 @@ extension AddonsView {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(macOS)
 /// A tiny JSON document used by the file exporter to save the addon config.
 struct AddonExportDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
@@ -1118,6 +1209,154 @@ struct AddonExportDocument: FileDocument {
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
+    }
+}
+
+
+private struct ProtectedBackupSheet: View {
+    enum Mode: Identifiable {
+        case export
+        case restore(Data)
+
+        var id: Int {
+            switch self {
+            case .export: 0
+            case .restore: 1
+            }
+        }
+
+        var isExport: Bool {
+            if case .export = self { return true }
+            return false
+        }
+    }
+
+    let mode: Mode
+    @ObservedObject var store: AddonStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var passphrase = ""
+    @State private var confirmation = ""
+    @State private var preview: [ProtectedAddonBackup.Entry]?
+    @State private var errorText: String?
+    @State private var isWorking = false
+    @State private var includeCredentials = false
+    @State private var showSave = false
+    @State private var document: AddonExportDocument?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let preview {
+                    Section("Review Before Import") {
+                        Text("Add-ons: \(preview.count)")
+                        Text("Saved credentials: \(preview.filter { $0.endpoint != nil }.count)")
+                        Text("Only proceed if you trust the sender. Nova has not contacted the add-on servers. Already configured entries are not overwritten. New entries start disabled.")
+                        Button("Import Add-ons") { restore(preview) }
+                    }
+                } else {
+                    Section {
+                        SecureField("Backup passphrase", text: $passphrase)
+                            .privacySensitive()
+                        if mode.isExport {
+                            SecureField("Confirm passphrase", text: $confirmation)
+                                .privacySensitive()
+                            Toggle("Include saved add-on credentials", isOn: $includeCredentials)
+                        }
+                        Button(mode.isExport ? "Encrypt Backup" : "Unlock and Review") { prepare() }
+                            .disabled(isWorking || !ProtectedAddonBackup.acceptsPassphrase(passphrase)
+                                      || (mode.isExport && passphrase != confirmation))
+                        if isWorking { ProgressView().accessibilityLabel("Working on backup") }
+                    } footer: {
+                        if mode.isExport {
+                            Text("Use five random words or a unique password of at least 20 characters. Send it separately from the file. Only include credentials for family you trust. Nova cannot revoke a copied credential; change it at the provider if needed.")
+                        } else {
+                            Text("Enter the passphrase provided by the sender. Unlocking will not import or activate anything.")
+                        }
+                    }
+                }
+
+                if let errorText {
+                    Text(errorText)
+                        .foregroundStyle(Theme.Colors.error)
+                }
+            }
+            .navigationTitle(mode.isExport ? "Protected Family Backup" : "Restore Family Backup")
+            .toolbar {
+                Button("Cancel") { dismiss() }.disabled(isWorking)
+            }
+            .interactiveDismissDisabled(isWorking)
+            .fileExporter(isPresented: $showSave, document: document, contentType: .json,
+                          defaultFilename: "Nova-Protected-Addons") { result in
+                document = nil
+                if case .success = result {
+                    dismiss()
+                } else {
+                    errorText = "The encrypted backup could not be saved."
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 440, minHeight: 350)
+        #endif
+    }
+
+    private func prepare() {
+        let secret = passphrase
+        passphrase = ""
+        confirmation = ""
+        errorText = nil
+        isWorking = true
+
+        switch mode {
+        case .export:
+            let entries = store.addons.map { addon in
+                ProtectedAddonBackup.Entry(addon: addon.storageRecord,
+                    endpoint: includeCredentials && addon.requiresConfiguredURL
+                        ? store.configuredEndpointForProtectedExport(addon) : nil)
+            }
+            Task {
+                defer { isWorking = false }
+                do {
+                    let data = try await Task.detached(priority: .userInitiated) {
+                        try ProtectedAddonBackup.seal(entries, passphrase: secret)
+                    }.value
+                    document = AddonExportDocument(data: data)
+                    showSave = true
+                } catch {
+                    errorText = "Couldn't encrypt the backup. Nothing was exported."
+                }
+            }
+        case .restore(let data):
+            Task {
+                defer { isWorking = false }
+                do {
+                    let entries = try await Task.detached(priority: .userInitiated) {
+                        try ProtectedAddonBackup.open(data, passphrase: secret)
+                    }.value
+                    try store.validateProtectedAddons(entries.map { ($0.addon, $0.endpoint) })
+                    preview = entries
+                } catch let error as ProtectedAddonBackup.Failure {
+                    errorText = error.errorDescription
+                } catch {
+                    errorText = "The backup contains add-ons that cannot be imported safely. Nothing was changed."
+                }
+            }
+        }
+    }
+
+    private func restore(_ entries: [ProtectedAddonBackup.Entry]) {
+        do {
+            try store.restoreProtectedAddons(entries.map { entry in
+                var addon = entry.addon
+                addon.isEnabled = false
+                return (addon, entry.endpoint)
+            })
+            preview = nil
+            ToastCenter.shared.show("Protected import finished")
+            dismiss()
+        } catch {
+            errorText = "Couldn't import the protected add-ons."
+        }
     }
 }
 #endif

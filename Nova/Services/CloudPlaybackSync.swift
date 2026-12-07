@@ -14,6 +14,8 @@ final class CloudPlaybackSync: CKSyncEngineDelegate {
         let operation: UUID
         var libraryRecord: CloudLibraryRecord?
         var historyTitle: String?
+        var manualWatchedAt: Date?
+        var isLegacyAmbiguousPlayback: Bool?
 
         func supersedes(_ other: Self) -> Bool {
             if revision != other.revision { return revision > other.revision }

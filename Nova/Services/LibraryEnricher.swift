@@ -114,7 +114,9 @@ final class LibraryEnricher: ObservableObject {
         if options.cleanTitles, item.editedFields?.contains(.title) != true {
             let source = item.metadata.filename ?? item.title
             var cleaned = MetadataParser.cleanTitle(from: source)
-            if options.useAI, let aiTitle = await aiCleanTitle(source) {
+            if options.useAI, AISearchService.isConfigured,
+               let filename = Self.aiFilename(item.metadata.filename, title: item.title),
+               let aiTitle = await aiCleanTitle(filename) {
                 cleaned = aiTitle
             }
             if !cleaned.isEmpty, cleaned != item.title {
@@ -144,10 +146,22 @@ final class LibraryEnricher: ObservableObject {
         return "Done — " + parts.joined(separator: " and ") + "."
     }
 
+    /// Never send a URL or folder path; skip titles needing no filename cleanup.
+    static func aiFilename(_ raw: String?, title: String) -> String? {
+        guard let raw, !raw.contains("://") else { return nil }
+        let parts = raw.split(whereSeparator: { $0 == "/" || $0 == Character(UnicodeScalar(UInt8(92))) })
+        guard let leaf = parts.last, !leaf.isEmpty, leaf.utf16.count <= 300 else { return nil }
+        let filename = String(leaf)
+        let cleaned = MetadataParser.cleanTitle(from: filename)
+        return cleaned.isEmpty || cleaned != title ? filename : nil
+    }
+
     private func aiCleanTitle(_ raw: String) async -> String? {
         let prompt = "Return only the clean movie or TV show title for this filename, with no year, resolution, codec, or release tags: \(raw)"
         do {
-            return try await AISearchService.rawTitles(for: prompt).first
+            let titles = try await AISearchService.rawTitles(for: prompt)
+            guard titles.count == 1 else { return nil }
+            return titles.first
         } catch {
             aiFailureCount += 1
             return nil

@@ -66,6 +66,8 @@ final class ViewingProfileStore: ObservableObject {
     @Published var activeProfileID: UUID {
         didSet {
             guard !applyingRemote, oldValue != activeProfileID else { return }
+            // Each device remembers its own profile; switching on Apple TV no longer switches the iPhone.
+            UserDefaults.standard.set(activeProfileID.uuidString, forKey: Self.deviceProfileKey)
             loadActivePreferences()
             persist()
         }
@@ -88,14 +90,20 @@ final class ViewingProfileStore: ObservableObject {
     private var applyingRemote = false
     private var legacyPreferences = AppleTVExperiencePreferences()
     private let localPreferencesKey = "nova.profile.homePreferences.v1"
+    static let deviceProfileKey = "nova.profile.activeOnThisDevice.v1"
+
+    /// The profile last used on this device, when it still exists; otherwise the synced choice.
+    static func deviceProfile(in profiles: [ViewingProfile], fallback: UUID) -> UUID {
+        if let raw = UserDefaults.standard.string(forKey: deviceProfileKey), let id = UUID(uuidString: raw),
+           profiles.contains(where: { $0.id == id }) { return id }
+        return profiles.contains(where: { $0.id == fallback }) ? fallback : profiles[0].id
+    }
     private var cancellable: AnyCancellable?
 
     private init() {
         if let saved = backing.load(), !saved.profiles.isEmpty {
             profiles = saved.profiles
-            activeProfileID = saved.profiles.contains(where: { $0.id == saved.activeProfileID })
-                ? saved.activeProfileID
-                : saved.profiles[0].id
+            activeProfileID = Self.deviceProfile(in: saved.profiles, fallback: saved.activeProfileID)
             preferences = saved.preferences
             legacyPreferences = saved.preferences
         } else {
@@ -119,9 +127,7 @@ final class ViewingProfileStore: ObservableObject {
                 self.applyingRemote = true
                 self.profiles = state.profiles
                 self.legacyPreferences = state.preferences
-                self.activeProfileID = state.profiles.contains(where: { $0.id == state.activeProfileID })
-                    ? state.activeProfileID
-                    : state.profiles[0].id
+                self.activeProfileID = Self.deviceProfile(in: state.profiles, fallback: state.activeProfileID)
                 self.loadActivePreferences()
                 self.applyingRemote = false
             }

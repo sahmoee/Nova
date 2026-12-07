@@ -76,21 +76,10 @@ struct RootView: View {
             .task(id: scenePhase) {
                 guard scenePhase == .active else { return }
                 await autoSyncFromCloud()
-                await env.libraryFolders.scanNewFolders(using: env)
             }
             .onReceive(CloudSync.shared.externalChange) { keys in
-                if keys.contains(BackupCompatibility.currentCloudKey) {
-                    Task { await autoSyncFromCloud() }
-                }
-                if keys.contains("cloud.smbShares") || keys.contains(where: { $0.hasPrefix(LibraryFolderMirror.prefix) }) {
-                    Task {
-                        // Give both independently delivered stores a chance to apply
-                        // their values before searching for a matching definition.
-                        try? await Task.sleep(for: .seconds(1))
-                        guard scenePhase == .active else { return }
-                        await env.libraryFolders.scanNewFolders(using: env)
-                    }
-                }
+                guard keys.contains(BackupCompatibility.currentCloudKey) else { return }
+                Task { await autoSyncFromCloud() }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background {

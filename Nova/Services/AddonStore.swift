@@ -11,20 +11,75 @@
 import Foundation
 import Combine
 
-private actor AddonDiskPersistence {
-    let fileURL: URL
+private struct AddonRecoveryCheckpoint: Codable {
+    let addons: [InstalledAddon]
+    let revision: Double
+}
 
-    init(fileURL: URL) { self.fileURL = fileURL }
+enum AddonCredentialError: LocalizedError {
+    case requiresSetup, mismatchedEndpoint, conflictingIdentity
 
-    func write(_ addons: [InstalledAddon]) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(addons)
-        // tvOS may purge Application Support after initialization.
-        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        try data.write(to: fileURL, options: [.atomic])
-        return data
+    var errorDescription: String? {
+        switch self {
+        case .requiresSetup: return "This add-on needs to be set up again."
+        case .mismatchedEndpoint: return "A saved setup does not match this add-on's origin."
+        case .conflictingIdentity: return "A saved add-on ID is already installed with a different origin."
+        }
+    }
+}
+
+/// Local only. The record contains just Nova's add-on UUID, last confirmed use,
+/// and a revocation marker, never an endpoint, provider account, or title.
+@MainActor
+final class AddonCredentialAudit {
+    static let shared = AddonCredentialAudit()
+
+    private struct State: Codable {
+        var lastUsed: [UUID: Date] = [:]
+        var revoked: Set<UUID> = []
+    }
+
+    private var state: State
+    private let account = "addon.credential.audit.local.v1"
+    let changed = PassthroughSubject<UUID, Never>()
+
+    private init() {
+        let bytes = try? KeychainStore.shared.localData(for: account)
+        state = bytes.flatMap { try? JSONDecoder().decode(State.self, from: $0) } ?? State()
+    }
+
+    func lastUse(_ id: UUID) -> Date? { state.lastUsed[id] }
+    func isRevoked(_ id: UUID) -> Bool { state.revoked.contains(id) }
+
+    func recordConfirmedUse(of addon: InstalledAddon) {
+        guard permitsTransport(for: addon) else { return }
+        let now = Date()
+        if let previous = state.lastUsed[addon.id], now.timeIntervalSince(previous) < 5 { return }
+        state.lastUsed[addon.id] = now
+        try? persist()
+        changed.send(addon.id)
+    }
+
+    func permitsTransport(for addon: InstalledAddon) -> Bool {
+        addon.manifestURLContainsSensitiveConfiguration && !isRevoked(addon.id)
+            && KeychainStore.shared.get(addon.secureManifestAccount) == addon.manifestURL.absoluteString
+    }
+
+    func revoke(_ id: UUID) throws {
+        state.revoked.insert(id)
+        changed.send(id)
+        try persist()
+    }
+
+    func allowAfterSetup(_ id: UUID) throws {
+        guard state.revoked.remove(id) != nil else { return }
+        do { try persist() }
+        catch { state.revoked.insert(id); throw error }
+        changed.send(id)
+    }
+
+    private func persist() throws {
+        try KeychainStore.shared.setLocalData(JSONEncoder().encode(state), for: account)
     }
 }
 
@@ -41,11 +96,13 @@ final class AddonStore: ObservableObject {
     @Published private(set) var lastPersistenceError: String?
     @Published private(set) var lastRemoved: InstalledAddon?
     private var lastRemovedSecret: String?
-    private var persistenceGeneration = 0
+    private var hasInventory = false
+    private var didSeedDefaults = false
+    private var inventoryRevision: Double = 0
+    private var checkpointAccount: String { "addon.inventory.recovery.v1." + fileURL.lastPathComponent }
     private var deletionGeneration = 0
 
     private let fileURL: URL
-    private let disk: AddonDiskPersistence
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private let client = StremioAddonClient()
@@ -64,7 +121,6 @@ final class AddonStore: ObservableObject {
             .urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         fileURL = support.appendingPathComponent(filename)
-        disk = AddonDiskPersistence(fileURL: fileURL)
         encoder.outputFormatting = [.prettyPrinted]
         load()
         migrateSensitiveURLsToKeychain()
@@ -81,6 +137,10 @@ final class AddonStore: ObservableObject {
             }
             .store(in: &cancellables)
 
+        AddonCredentialAudit.shared.changed
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
         // Reload the installed addons after a backup restore writes the new list to
         // disk; otherwise this store keeps the set it read at launch.
         NotificationCenter.default.addObserver(
@@ -93,79 +153,91 @@ final class AddonStore: ObservableObject {
     /// Re-reads the installed addons from disk and iCloud. Used after a restore.
     func reload() {
         load()
-        mergeFromCloud()
+        migrateSensitiveURLsToKeychain()
+        mergeFromCloud(force: true)
     }
 
     // MARK: - Persistence
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL) else { return }
-        addons = (try? decoder.decode([InstalledAddon].self, from: data)) ?? []
-    }
-
-    private func persist(explicitlyRemovingLast: Bool = false) {
-        persistenceGeneration += 1
-        let generation = persistenceGeneration
-        let snapshot = addons.map { addon -> InstalledAddon in
-            var safe = addon
-            safe.manifestURL = addon.redactedManifestURL
-            return safe
-        }
-        Task {
-            do {
-                guard generation == persistenceGeneration else { return }
-                let data = try await disk.write(snapshot)
-                guard generation == persistenceGeneration else { return }
-                CloudSync.shared.setData(data, forKey: Self.cloudKey)
-                CloudSync.shared.setBool(explicitlyRemovingLast && snapshot.isEmpty, forKey: Self.emptyCloudKey)
-                lastPersistenceError = nil
-            } catch {
-                lastPersistenceError = error.localizedDescription
-                NovaLog.sync.error("Add-on persistence failed: \(error.localizedDescription, privacy: .public)")
-            }
+        let checkpoint = (try? KeychainStore.shared.localData(for: checkpointAccount))
+            .flatMap { try? decoder.decode(AddonRecoveryCheckpoint.self, from: $0) }
+        if let data = try? Data(contentsOf: fileURL),
+           let saved = try? decoder.decode([InstalledAddon].self, from: data) {
+            addons = saved
+            hasInventory = true
+            inventoryRevision = checkpoint?.addons == saved ? checkpoint?.revision ?? 0 : 0
+        } else if let checkpoint, !CloudSync.shared.isPaused(.addons) {
+            addons = checkpoint.addons
+            saveLocally(revision: checkpoint.revision)
         }
     }
 
-    /// Pulls the iCloud addon list if it exists and differs from local.
-    private func mergeFromCloud() {
+    private func persist() {
+        let revision = Date().timeIntervalSince1970
+        guard let data = saveLocally(revision: revision) else { return }
+        CloudSync.shared.setData(data, forKey: Self.cloudKey)
+        CloudSync.shared.setBool(addons.isEmpty, forKey: Self.emptyCloudKey)
+    }
+
+    @discardableResult
+    private func saveLocally(revision: Double) -> Data? {
+        // This small atomic write stays ordered with iCloud callbacks and removal.
+        // No asynchronous startup write can replace a newer restored inventory.
+        let snapshot = addons.map(\.storageRecord)
+        hasInventory = true
+        inventoryRevision = revision
+        do {
+            let data = try encoder.encode(snapshot)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try data.write(to: fileURL, options: [.atomic])
+            let checkpoint = try encoder.encode(AddonRecoveryCheckpoint(addons: snapshot, revision: revision))
+            try KeychainStore.shared.setLocalData(checkpoint, for: checkpointAccount)
+            lastPersistenceError = nil
+            return data
+        } catch {
+            lastPersistenceError = error.localizedDescription
+            return try? encoder.encode(snapshot)
+        }
+    }
+
+    private func mergeFromCloud(force: Bool = false) {
         applySettingsDeletion()
-        guard let data = CloudSync.shared.data(forKey: Self.cloudKey),
+        let cloud = CloudSync.shared
+        guard cloud.accountAvailable, let data = cloud.data(forKey: Self.cloudKey),
               let cloudAddons = try? decoder.decode([InstalledAddon].self, from: data) else { return }
-        // Legacy empty snapshots are ambiguous. Only an explicit removal clears a populated list.
-        guard !cloudAddons.isEmpty || CloudSync.shared.bool(forKey: Self.emptyCloudKey) == true else { return }
-        if cloudAddons != addons {
-            persistenceGeneration += 1
-            let generation = persistenceGeneration
-            addons = cloudAddons
-            // Persist locally without re-pushing identical data to the cloud.
-            let snapshot = addons
-            Task {
-                do {
-                    guard generation == persistenceGeneration else { return }
-                    _ = try await disk.write(snapshot)
-                }
-                catch { lastPersistenceError = error.localizedDescription }
-            }
+        let revision = cloud.double(forKey: "nova.data.modified." + Self.cloudKey) ?? 0
+        guard AddonInventoryRestorePolicy.acceptsCloud(
+            addons: cloudAddons, explicitlyEmpty: cloud.bool(forKey: Self.emptyCloudKey) == true,
+            revision: revision, localRevision: inventoryRevision, forcingPull: force
+        ) else { return }
+        let normalized = migrateSensitiveRecords(cloudAddons)
+        if !hasInventory || normalized != addons || revision > inventoryRevision {
+            addons = normalized
+            saveLocally(revision: revision)
         }
     }
 
-    /// One-time migration for older builds that persisted configured transport URLs
-    /// directly in addons.json/iCloud. The complete value moves to Keychain and the
-    /// in-memory record is redacted before the next persistence pass.
-    private func migrateSensitiveURLsToKeychain() {
-        var changed = false
-        for index in addons.indices where addons[index].manifestURLContainsSensitiveConfiguration {
-            let fullURL = addons[index].manifestURL
-            do {
-                try KeychainStore.shared.set(fullURL.absoluteString,
-                                             for: addons[index].secureManifestAccount)
-                addons[index].manifestURL = addons[index].redactedManifestURL
-                changed = true
-            } catch {
-                lastPersistenceError = error.localizedDescription
+    private func migrateSensitiveRecords(_ records: [InstalledAddon]) -> [InstalledAddon] {
+        records.map { addon in
+            if addon.manifestURLContainsSensitiveConfiguration,
+               !AddonCredentialAudit.shared.isRevoked(addon.id) {
+                do {
+                    try KeychainStore.shared.set(addon.manifestURL.absoluteString,
+                                                 for: addon.secureManifestAccount)
+                } catch {
+                    lastPersistenceError = error.localizedDescription
+                }
             }
+            return addon.storageRecord
         }
-        if changed { persist() }
+    }
+
+    private func migrateSensitiveURLsToKeychain() {
+        let normalized = migrateSensitiveRecords(addons)
+        if normalized != addons { addons = normalized }
+        if hasInventory { saveLocally(revision: inventoryRevision) }
     }
 
     // MARK: - Queries
@@ -173,7 +245,7 @@ final class AddonStore: ObservableObject {
     /// Enabled addons, unless Safe Mode is on (in which case none are active, so a
     /// misbehaving addon can't stall catalogs, streams, or subtitles).
     var enabled: [InstalledAddon] {
-        SafeMode.isOn ? [] : addons.filter { $0.isEnabled }.map(resolved)
+        SafeMode.isOn ? [] : addons.filter { $0.isEnabled }.compactMap(availableTransport)
     }
     var streamAddons: [InstalledAddon] { enabled.filter { $0.supports(resource: "stream") } }
     var subtitleAddons: [InstalledAddon] { enabled.filter { $0.supports(resource: "subtitles") } }
@@ -186,15 +258,103 @@ final class AddonStore: ObservableObject {
     /// Returns a copy with its Keychain-backed transport URL restored for network
     /// requests. Callers must not persist or display this resolved copy.
     func resolved(_ addon: InstalledAddon) -> InstalledAddon {
-        guard let stored = KeychainStore.shared.get(addon.secureManifestAccount),
-              let url = URL(string: stored) else { return addon }
+        guard !AddonCredentialAudit.shared.isRevoked(addon.id),
+              let stored = KeychainStore.shared.get(addon.secureManifestAccount),
+              let url = URL(string: stored),
+              url.redactedForAddonStorage == addon.redactedManifestURL else { return addon }
         var copy = addon
         copy.manifestURL = url
         return copy
     }
 
     func resolvedAddon(id: UUID) -> InstalledAddon? {
-        addons.first(where: { $0.id == id }).map(resolved)
+        addons.first(where: { $0.id == id }).flatMap(availableTransport)
+    }
+
+    private func availableTransport(_ addon: InstalledAddon) -> InstalledAddon? {
+        let endpoint = resolved(addon)
+        if addon.requiresProtectedTransport && endpoint.manifestURL == addon.manifestURL { return nil }
+        return endpoint
+    }
+
+    func lastConfiguredUse(for addon: InstalledAddon) -> Date? {
+        AddonCredentialAudit.shared.lastUse(addon.id)
+    }
+
+    func revokeConfiguredCredential(for addon: InstalledAddon) throws {
+        guard let index = addons.firstIndex(where: { $0.id == addon.id }),
+              addons[index].requiresConfiguredURL else { return }
+        let installed = addons[index]
+        // Block stale resolved copies before attempting Keychain deletion. Even
+        // if a platform denies one deletion, the local tombstone still applies.
+        let marker = Result { try AddonCredentialAudit.shared.revoke(installed.id) }
+        let deletion = Result { try KeychainStore.shared.delete(installed.secureManifestAccount) }
+        addons[index].protectedTransport = true
+        availableUpdates.removeValue(forKey: installed.id)
+        persist()
+        try deletion.get()
+        try marker.get()
+    }
+
+    /// For the explicit, protected export UI only. Ordinary export stays redacted.
+    func configuredEndpointForProtectedExport(_ addon: InstalledAddon) -> URL? {
+        guard let installed = addons.first(where: { $0.id == addon.id }),
+              let endpoint = availableTransport(installed),
+              AddonCredentialAudit.shared.permitsTransport(for: endpoint) else { return nil }
+        return endpoint.manifestURL
+    }
+
+    /// Credentials arrive only after decrypting and reviewing a protected backup.
+    /// This does not fetch endpoints or copy a secret across different origins.
+    func restoreProtectedAddon(_ addon: InstalledAddon, endpoint: URL?) throws {
+        try restoreProtectedAddons([(addon, endpoint)])
+    }
+
+    func validateProtectedAddons(_ entries: [(addon: InstalledAddon, endpoint: URL?)]) throws {
+        let existing = Dictionary(addons.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<UUID>()
+        for (addon, endpoint) in entries {
+            guard seen.insert(addon.id).inserted else { throw AddonCredentialError.conflictingIdentity }
+            guard addon.manifestURL.scheme?.lowercased() == "https", addon.manifestURL.host != nil,
+                  !addon.manifestURLContainsSensitiveConfiguration else { throw AddonCredentialError.mismatchedEndpoint }
+            if let local = existing[addon.id], local.redactedManifestURL != addon.manifestURL {
+                throw AddonCredentialError.conflictingIdentity
+            }
+            if let endpoint {
+                let configured = InstalledAddon(manifestURL: endpoint, name: "")
+                guard endpoint.scheme?.lowercased() == "https", endpoint.host != nil,
+                      endpoint.path.lowercased().hasSuffix("/manifest.json"),
+                      configured.manifestURLContainsSensitiveConfiguration,
+                      configured.redactedManifestURL == addon.manifestURL else {
+                    throw AddonCredentialError.mismatchedEndpoint
+                }
+            }
+        }
+    }
+
+    func restoreProtectedAddons(_ entries: [(addon: InstalledAddon, endpoint: URL?)]) throws {
+        try validateProtectedAddons(entries)
+        var updated = false
+        defer { if updated { persist() } }
+        for (addon, endpoint) in entries {
+            let index = addons.firstIndex(where: { $0.id == addon.id })
+            let existing = index.map { addons[$0] }
+            if let existing {
+                // Restore fills gaps; it never replaces a working configuration
+                // or rewrites the user's local ordering, filters, or metadata.
+                guard endpoint != nil, existing.requiresConfiguredURL,
+                      availableTransport(existing) == nil else { continue }
+            }
+            var record = existing ?? addon.storageRecord
+            if let endpoint {
+                record.protectedTransport = true
+                try KeychainStore.shared.set(endpoint.absoluteString, for: addon.secureManifestAccount)
+                try AddonCredentialAudit.shared.allowAfterSetup(addon.id)
+            }
+            if let index { addons[index] = record }
+            else { addons.append(record) }
+            updated = true
+        }
     }
 
     // MARK: - Install / remove
@@ -209,10 +369,28 @@ final class AddonStore: ObservableObject {
         var addon = try await client.fetchManifest(at: manifestURL)
         guard generation == deletionGeneration else { throw CancellationError() }
         if addon.manifestURLContainsSensitiveConfiguration {
+            let previouslyRevoked = addons.filter {
+                $0.manifestURL == addon.redactedManifestURL && AddonCredentialAudit.shared.isRevoked($0.id)
+            }
+            if previouslyRevoked.count == 1, let existing = previouslyRevoked.first {
+                // A user may reconfigure a revoked entry without adding a duplicate
+                // or resetting its ordering, enabled state, and labels.
+                addon.id = existing.id
+                addon.isEnabled = existing.isEnabled
+                addon.addedDate = existing.addedDate
+                addon.category = existing.category
+                addon.tags = existing.tags
+            }
             try KeychainStore.shared.set(manifestURL.absoluteString, for: addon.secureManifestAccount)
-            addon.manifestURL = addon.redactedManifestURL
+            try AddonCredentialAudit.shared.allowAfterSetup(addon.id)
+            let configured = addon
+            addon = addon.storageRecord
+            if let index = addons.firstIndex(where: { $0.id == addon.id }) { addons[index] = addon }
+            else { addons.append(addon) }
+            AddonCredentialAudit.shared.recordConfirmedUse(of: configured)
+        } else {
+            addons.append(addon)
         }
-        addons.append(addon)
         persist()
         return addon
     }
@@ -223,7 +401,7 @@ final class AddonStore: ObservableObject {
         lastRemoved = removed
         lastRemovedSecret = KeychainStore.shared.get(removed.secureManifestAccount)
         try? KeychainStore.shared.delete(removed.secureManifestAccount)
-        persist(explicitlyRemovingLast: addons.isEmpty)
+        persist()
     }
 
     func undoLastRemoval() {
@@ -309,10 +487,13 @@ final class AddonStore: ObservableObject {
         var checked: [UUID: Date] = [:]
         await withTaskGroup(of: (UUID, Health, Int?).self) { group in
             for addon in addons {
+                guard let resolved = resolvedAddon(id: addon.id) else {
+                    result[addon.id] = .broken("The saved configuration is not available in Keychain.")
+                    continue
+                }
                 group.addTask {
                     let start = Date()
                     do {
-                        let resolved = await self.resolved(addon)
                         _ = try await self.client.probe(addon: resolved)
                         let ms = Int(Date().timeIntervalSince(start) * 1000)
                         return (addon.id, .reachable, ms)
@@ -340,9 +521,9 @@ final class AddonStore: ObservableObject {
         var found: [UUID: InstalledAddon] = [:]
         await withTaskGroup(of: (UUID, InstalledAddon?).self) { group in
             for addon in addons {
+                guard let resolved = resolvedAddon(id: addon.id) else { continue }
                 group.addTask {
-                    let resolved = await self.resolved(addon)
-                    return (addon.id, try? await self.client.fetchManifestRetrying(at: resolved.manifestURL))
+                    return (addon.id, try? await self.client.fetchManifestRetrying(at: resolved.manifestURL, installedAddon: resolved))
                 }
             }
             for await (id, fresh) in group {
@@ -432,18 +613,25 @@ final class AddonStore: ObservableObject {
     /// Seeds Cinemeta (metadata) and any config-file addons if not present.
     /// Safe to call repeatedly; only installs what's missing.
     func seedDefaultsIfNeeded() async {
-        guard CloudSync.shared.deletionDate(.addons) == 0 else { return }
-        if !contains(manifestURL: Self.cinemetaManifest) {
-            _ = try? await install(manifestURL: Self.cinemetaManifest)
+        let cloud = CloudSync.shared
+        guard !hasInventory, !didSeedDefaults, cloud.deletionDate(.addons) == 0, !cloud.isPaused(.addons) else { return }
+        didSeedDefaults = true
+        var defaults: [InstalledAddon] = []
+        var seen = Set<URL>()
+        let generation = deletionGeneration
+        for url in [Self.cinemetaManifest] + AppConfig.shared.seedAddonURLs where seen.insert(url).inserted {
+            guard let fetched = try? await client.fetchManifest(at: url) else { continue }
+            guard !hasInventory, deletionGeneration == generation else { return }
+            defaults.append(fetched)
         }
-        for url in AppConfig.shared.seedAddonURLs where !contains(manifestURL: url) {
-            _ = try? await install(manifestURL: url)
-        }
+        guard !defaults.isEmpty, !hasInventory, deletionGeneration == generation else { return }
+        addons = migrateSensitiveRecords(defaults)
+        // Defaults are only a fallback. Do not create a local inventory that
+        // masks a pending backup bootstrap or publish them over iCloud KVS.
     }
 
     func applySettingsDeletion() {
         guard CloudSync.shared.consumeDeletion(.addons, consumer: ".addons") else { return }
-        persistenceGeneration += 1
         deletionGeneration += 1
         addons = []
         availableUpdates = [:]
@@ -451,17 +639,7 @@ final class AddonStore: ObservableObject {
         lastRemovedSecret = nil
         lastPingMS = [:]
         lastHealthCheck = [:]
-        let generation = persistenceGeneration
-        Task {
-            do {
-                guard generation == persistenceGeneration else { return }
-                _ = try await disk.write([])
-                lastPersistenceError = nil
-            } catch {
-                CloudSync.shared.retryDeletion(.addons, consumer: ".addons")
-                lastPersistenceError = error.localizedDescription
-            }
-        }
+        saveLocally(revision: CloudSync.shared.deletionDate(.addons))
     }
 
     func pushSettingsDataToCloud() {
@@ -471,7 +649,7 @@ final class AddonStore: ObservableObject {
 
     func pullSettingsDataFromCloud() {
         CloudSync.shared.resumeSync(.addons, pulling: true)
-        mergeFromCloud()
+        mergeFromCloud(force: true)
     }
 }
 

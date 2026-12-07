@@ -40,21 +40,6 @@ enum MetadataParser {
         return meta
     }
 
-    /// Keep the display name untouched but remove a release-year suffix for
-    /// provider lookup. A title that starts with a year (1917, 2001: …) survives.
-    static func smbArtworkLookup(from title: String, year: Int?) -> String {
-        guard let year else { return title }
-        let pattern = #"\s+[\(\[]?"# + String(year) + #"[\)\]]?\s*$"#
-        guard let suffix = title.range(of: pattern, options: .regularExpression) else { return title }
-        let prefix = title[..<suffix.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-        return prefix.isEmpty ? title : prefix
-    }
-
-    static func smbArtworkIdentity(_ title: String) -> String {
-        let normalized = title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-        return String(normalized.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
-    }
-
     // MARK: - Pattern helpers
 
     private static func matchSeasonEpisode(in s: String) -> (season: Int, episode: Int)? {

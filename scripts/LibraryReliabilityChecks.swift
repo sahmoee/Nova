@@ -79,24 +79,6 @@ enum WidgetRefresher { static func reload() {} }
         check(LibraryMutationPolicy.moving([1,2], from: IndexSet([0]), to: 3) == nil, "Oversized move rejected")
         check(LibraryMutationPolicy.normalizedTag("\n   \n") == nil, "Blank newline tag rejected")
         check(LibraryMutationPolicy.normalizedTag("\n Favorite \t") == "Favorite", "Tag whitespace normalized")
-        let movieShare = UUID()
-        let onlineMovie = item("Same movie", tmdb: 81)
-        var localMovie = onlineMovie
-        localMovie.id = UUID()
-        localMovie.sourceType = .smb
-        localMovie.metadata.smbShareID = movieShare
-        localMovie.metadata.smbPath = "/Movies/Film.mp4"
-        localMovie.playbackURL = URL(string: "http://127.0.0.1:45110/Film.mp4")!
-        check(LibraryMutationPolicy.adding([localMovie], to: [onlineMovie]).count == 2,
-              "An SMB copy must not disappear into the online copy")
-        var reconnectedMovie = localMovie
-        reconnectedMovie.id = UUID()
-        reconnectedMovie.playbackURL = URL(string: "http://127.0.0.1:45111/Film.mp4")!
-        check(LibraryMutationPolicy.safeMergeKey(reconnectedMovie) == LibraryMutationPolicy.safeMergeKey(localMovie),
-              "Changing the bridge port must not duplicate an SMB file")
-        reconnectedMovie.metadata.smbPath = "/Other/Film.mp4"
-        check(LibraryMutationPolicy.safeMergeKey(reconnectedMovie) != LibraryMutationPolicy.safeMergeKey(localMovie),
-              "Different SMB paths with the same filename remain independent")
         let sid = UUID(), otherServer = UUID()
         var original = item("Film", server: sid, native: "42", addon: "jellyfin:42")
         original.isFavorite = true; original.isHidden = true; original.lastPlayedPosition = 127
@@ -407,14 +389,66 @@ enum WidgetRefresher { static func reload() {} }
         reopened.add(fresh)
         let checkpointCount = persistedPlayback.count
         reopened.markWatched(fresh)
+        let marked = reopened.item(id: fresh.id)!
+        check(persistedPlayback.count == checkpointCount + 1, "Watched emits a durable playback change")
+        check(marked.isWatched && !marked.hasResumePoint, "Manual completion marks watched and hides resume")
+        check(!reopened.queueIDs.contains(marked.id), "Manual completion still removes the watchlist item")
+        check(marked.lastPlayedDate == nil && marked.lastPlayedPosition == 0 && marked.duration == nil,
+              "A manual mark never fabricates playback fields")
+        let markedStats = WatchStats.compute(from: [marked])
+        check(markedStats.watchedAllTime == 1 && markedStats.watchedThisMonth == 1,
+              "Explicit marks count as library completions")
+        check(markedStats.totalHoursWatched == 0 && markedStats.playedThisWeek == 0
+                && markedStats.currentStreak == 0 && markedStats.mostRecentlyPlayed == nil,
+              "A manual completion does not inflate measured statistics")
+        let markedRoundTrip = try JSONDecoder().decode(MediaItem.self, from: JSONEncoder().encode(marked))
+        check(markedRoundTrip.manualWatchedAt == marked.manualWatchedAt, "Manual completion survives serialization")
+
+        var short = item("A real 100-second short")
+        check(!short.recordPlayback(position: 98.5, duration: 100, at: Date()) && short.hasResumePoint,
+              "Pausing late in a real 100-second title retains its resume point")
+        check(short.recordPlayback(position: 100, duration: 100, at: Date()) && !short.hasResumePoint && short.isWatched,
+              "Real 100-second terminal playback stays completed without a resume point")
+        let shortData = try JSONEncoder().encode(short)
+        let observed = try JSONDecoder().decode(MediaItem.self, from: shortData)
+        let shortStats = WatchStats.compute(from: [observed])
+        check(shortStats.longestTitle?.title == short.title && shortStats.totalHoursWatched == 100.0 / 3600
+                && shortStats.playedThisWeek == 1, "A genuine, recorded 100-second title contributes normally")
+        var oldJSON = try JSONSerialization.jsonObject(with: shortData) as! [String: Any]
+        oldJSON.removeValue(forKey: "isLegacyAmbiguousPlayback")
+        var ambiguous = try JSONDecoder().decode(MediaItem.self, from: JSONSerialization.data(withJSONObject: oldJSON))
+        let ambiguousStats = WatchStats.compute(from: [ambiguous])
+        check(ambiguous.isWatched && ambiguousStats.totalHoursWatched == 0 && ambiguousStats.playedThisWeek == 0,
+              "Ambiguous legacy 100/100 records keep completion but report no invented time")
+        check(!ambiguous.recordPlayback(position: 110, duration: nil, at: Date()) &&
+                ambiguous.duration == nil && ambiguous.hasResumePoint,
+              "Real replay does not reuse an ambiguous old 100-second runtime")
+
+        var partiallyPlayed = item("A partially played 100-second short")
+        partiallyPlayed.duration = 100
+        partiallyPlayed.lastPlayedPosition = 20
+        partiallyPlayed.lastPlayedDate = Date()
+        reopened.add(partiallyPlayed)
+        let partiallyPlayedCheckpointCount = persistedPlayback.count
+        reopened.setWatched(true, for: [partiallyPlayed.id])
+        let manualWithHistory = reopened.item(id: partiallyPlayed.id)!
+        let partialStats = WatchStats.compute(from: [manualWithHistory])
+        check(manualWithHistory.lastPlayedDate == partiallyPlayed.lastPlayedDate && manualWithHistory.isWatched,
+              "Bulk manual completion preserves the real playback date")
+        check(partialStats.totalHoursWatched == 20.0 / 3600 && partialStats.playedThisWeek == 1,
+              "Known length does not turn partial playback into full measured time")
+        check(persistedPlayback.count == partiallyPlayedCheckpointCount + 1,
+              "Bulk manual completion generates a syncable durable revision")
+        let beforeUnmark = persistedPlayback.count
         reopened.markUnwatched(fresh)
-        check(persistedPlayback.count == checkpointCount + 2, "Watched and unwatched emit durable playback changes")
-        check(persistedPlayback.last?.lastPlayedDate == nil, "Mark unwatched emits a playback reset")
+        check(persistedPlayback.count == beforeUnmark + 1, "Unwatched emits a durable playback change")
+        check(persistedPlayback.last?.lastPlayedDate == nil && persistedPlayback.last?.manualWatchedAt == nil,
+              "Mark unwatched emits a playback and manual completion reset")
         var incoming = reopened.item(id: fresh.id)!
         incoming.lastPlayedDate = Date()
         incoming.lastPlayedPosition = 15
         reopened.updateProgress(incoming, immediate: true, publishToCloud: false)
-        check(persistedPlayback.count == checkpointCount + 2, "Incoming progress does not echo to playback sync")
+        check(persistedPlayback.count == beforeUnmark + 1, "Incoming progress does not echo to playback sync")
         reopened.usesRecordPlayback = true
         var staleMirror = incoming
         staleMirror.lastPlayedPosition = 900

@@ -43,6 +43,49 @@ enum NovaWorkerConfiguration {
         baseURL(value)?.absoluteString
     }
 
+    /// A custom origin is eligible only after an explicit, device-local save.
+    static func routingBase(savedAddress: String?, boundEndpoint: String?, preferHosted: Bool) -> URL {
+        let hosted = URL(string: defaultBaseURL)!
+        guard !preferHosted, let savedAddress, let boundEndpoint,
+              let base = baseURL(savedAddress), base.absoluteString == boundEndpoint else { return hosted }
+        return base
+    }
+
+    /// One authenticated request per explicit search. Model selection stays in the
+    /// Worker, not the client, and there is no direct provider fallback.
+    static func titlesRequest(base: URL, query: String, mode: String?, count: Int?,
+                              headers: [String: String]) throws -> URLRequest {
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw InputError.emptyQuery }
+        guard clean.utf16.count <= 2_000 else { throw InputError.queryTooLong }
+        struct Payload: Encodable {
+            let query: String
+            let mode: String?
+            let count: Int?
+        }
+        let collections = mode == "collections"
+        let payload = Payload(query: clean, mode: collections ? "collections" : nil,
+                              count: collections ? min(max(count ?? 2, 2), 8) : nil)
+        let url = endpoint(base: base, path: NovaIdentifiers.WorkerPath.titles)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        request.httpBody = try JSONEncoder().encode(payload)
+        return request
+    }
+
+    enum InputError: LocalizedError {
+        case emptyQuery, queryTooLong
+
+        var errorDescription: String? {
+            switch self {
+            case .emptyQuery: return "Enter a search first."
+            case .queryTooLong: return "Shorten your search to 2,000 characters or fewer."
+            }
+        }
+    }
+
     /// Appends a canonical Worker route while preserving a base path used by a
     /// custom domain or reverse proxy (for example, `/nova`).
     static func endpoint(base: URL, path: String) -> URL {

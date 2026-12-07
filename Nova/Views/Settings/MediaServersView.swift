@@ -114,6 +114,14 @@ final class SonarrStore: ObservableObject {
         }
     }
 
+    /// Every episode of one series, for the per-season missing list.
+    func seriesEpisodes(_ seriesID: Int) async throws -> [Episode] {
+        guard let baseURL, let key = KeychainStore.shared.get(Self.keyAccount), !key.isEmpty else {
+            throw SonarrConnectionError.message("Enter your Sonarr address and API key first.")
+        }
+        return try await request("episode?seriesId=\(seriesID)", baseURL: baseURL, key: key, generation: generation)
+    }
+
     private func calendarPath() -> String {
         let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime]
         let start = formatter.string(from: Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? Date())
@@ -281,7 +289,7 @@ private struct SonarrDashboard: View {
             }
             LazyVStack(spacing: Theme.Spacing.sm) {
                 ForEach(results) { item in
-                    NavigationLink { SonarrSeriesDetail(series: item) } label: {
+                    NavigationLink { SonarrSeriesDetail(series: item, store: store) } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(item.title).font(.headline)
                             Text(item.monitored ? "Monitored" : "Unmonitored").font(.subheadline)
@@ -370,8 +378,12 @@ private struct SonarrDashboard: View {
 
 private struct SonarrSeriesDetail: View {
     let series: SonarrSeries
+    let store: SonarrStore
+    @State private var missingBySeason: [(season: Int, episodes: [SonarrEpisode])] = []
+    @State private var missingState = "Loading missing episodes…"
     var body: some View {
         SonarrDetailCanvas(title: series.title) {
+            missingSection
             Label(series.monitored ? "Monitored by Sonarr" : "Unmonitored", systemImage: series.monitored ? "checkmark.circle" : "minus.circle")
             if let stats = series.statistics {
                 detail("Episode files", stats.episodeFileCount.map(String.init) ?? "Unavailable")
@@ -382,6 +394,30 @@ private struct SonarrSeriesDetail: View {
             } else { Text("Sonarr did not return episode statistics for this series.") }
             Text("Counts are Sonarr's series statistics, not a check that Nova can play every file. The missing estimate is expected episodes minus files, with a minimum of zero. This page does not change monitoring or trigger searches.")
                 .font(.footnote).foregroundStyle(Theme.Colors.textSecondary)
+        }
+    }
+    @ViewBuilder private var missingSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text("Missing by season").font(.headline).accessibilityAddTraits(.isHeader)
+            if missingBySeason.isEmpty {
+                Text(missingState).font(.subheadline).foregroundStyle(Theme.Colors.textSecondary)
+            }
+            ForEach(missingBySeason, id: \.season) { group in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Season \(group.season) · \(group.episodes.count) missing").font(.subheadline.weight(.semibold))
+                    ForEach(group.episodes) { episode in
+                        Text("E\(episode.episodeNumber) · \(episode.title)").font(.footnote).foregroundStyle(Theme.Colors.textSecondary)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .task(id: series.id) {
+            do {
+                missingBySeason = SonarrDashboardPolicy.missingBySeason(try await store.seriesEpisodes(series.id))
+                missingState = "No aired, monitored episodes are missing."
+            } catch is CancellationError {
+            } catch { missingState = error.localizedDescription }
         }
     }
     private func detail(_ title: String, _ value: String) -> some View {

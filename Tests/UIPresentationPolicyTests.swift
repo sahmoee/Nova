@@ -3,21 +3,24 @@ import XCTest
 
 @MainActor
 final class UIPresentationPolicyTests: XCTestCase {
-    func testQuietCinemaHeroMetricsPreservePlatformDensity() {
-        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPhone), 390)
-        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPad), 480)
-        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .appleTV), 640)
+    func testHomeHeroUsesPlatformMinimumsAndScalesWithAvailableHeight() {
+        XCTAssertEqual(OmniStyle.homeHeroHeight(in: 350, platform: .iPhone, collapsed: false), 420)
+        XCTAssertEqual(OmniStyle.homeHeroHeight(in: 350, platform: .iPad, collapsed: false), 460)
+        XCTAssertEqual(OmniStyle.homeHeroHeight(in: 350, platform: .mac, collapsed: false), 285)
+        XCTAssertEqual(OmniStyle.homeHeroHeight(in: 1_000, platform: .iPhone, collapsed: false), 600, accuracy: 0.001)
+        XCTAssertEqual(OmniStyle.homeHeroHeight(in: 1_000, platform: .iPad, collapsed: false), 620, accuracy: 0.001)
+        XCTAssertEqual(OmniStyle.homeHeroHeight(in: 1_000, platform: .mac, collapsed: false), 680, accuracy: 0.001)
     }
 
-    func testQuietCinemaHeroGrowsOnlyForAccessibilityText() {
-        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPhone, accessibilityText: true), 470)
-        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPad, accessibilityText: true), 560)
-        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .appleTV, accessibilityText: true), 640)
-        XCTAssertEqual(PlatformCapabilities.homeHeroHeight(for: .iPhone, accessibilityText: false), 390)
+    func testHomeHeroCollapsesOnlyOnAppleTV() {
+        XCTAssertEqual(OmniStyle.homeHeroHeight(in: 1_000, platform: .appleTV, collapsed: false), 820, accuracy: 0.001)
+        XCTAssertEqual(OmniStyle.homeHeroHeight(in: 1_000, platform: .appleTV, collapsed: true), 420, accuracy: 0.001)
+        XCTAssertEqual(OmniStyle.homeHeroHeight(in: 1_000, platform: .iPhone, collapsed: true), 600, accuracy: 0.001)
     }
 
-    func testPrimaryNavigationKeepsLibraryAtTheCenter() {
-        XCTAssertEqual(AppTab.primaryTabs, [.home, .library, .discover, .settings])
+    func testPrimaryNavigationMatchesEachShell() {
+        XCTAssertEqual(AppTab.primaryTabs, [.home, .discover, .movies, .series, .library, .settings])
+        XCTAssertEqual(AppTab.phoneTabs, [.home, .discover, .library, .settings])
     }
 
     func testHeroOffersOnePrimaryAndAtMostOneSecondaryAction() {

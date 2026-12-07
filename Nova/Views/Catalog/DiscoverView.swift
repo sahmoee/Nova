@@ -22,6 +22,7 @@ struct DiscoverView: View {
     @State private var state: ViewState = .idle
     @State private var hasTMDBKey = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var searchRequestID = UUID()
 
     // Predictive search.
     @State private var suggestions: [CatalogItem] = []
@@ -201,7 +202,7 @@ struct DiscoverView: View {
             Image(systemName: "magnifyingglass")
                 .font(.appFont(24))
                 .foregroundStyle(Theme.Colors.textSecondary)
-            TextField("Search movies and shows", text: $query, prompt:
+            TextField("Search movies and shows", text: typedQuery, prompt:
                 PlatformCapabilities.platform == .mac ? Text("") : Text("Search movies and shows").foregroundStyle(Theme.Colors.textSecondary))
                 .textFieldStyle(.plain)
                 .font(.appFont(26))
@@ -223,13 +224,11 @@ struct DiscoverView: View {
                 .textInputAutocapitalization(.words)
                 #endif
                 .onSubmit { triggerSearch() }
-                .onChange(of: query) { _, _ in debounceSearch(); debounceSuggest() }
             if !query.isEmpty {
                 Button {
                     query = ""
+                    _ = beginSearchRequest()
                     results = []
-                    suggestions = []
-                    correctedQuery = nil
                     state = .idle
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -242,7 +241,7 @@ struct DiscoverView: View {
             }
             // AI (natural-language) search via the user's Worker.
             Button {
-                Task { await runAISearch() }
+                triggerAISearch()
             } label: {
                 ZStack {
                     if aiSearching {
@@ -350,17 +349,22 @@ struct DiscoverView: View {
         }
     }
 
-    private func debounceSuggest() {
-        suggestTask?.cancel()
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard q.count >= 2 else { suggestions = []; return }
+    private var typedQuery: Binding<String> {
+        Binding(get: { query }, set: { value in
+            guard query != value else { return }
+            query = value
+            debounceSearch()
+        })
+    }
+
+    private func debounceSuggest(_ q: String, requestID: UUID) {
         suggestTask = Task {
             // Shorter debounce than full search so suggestions feel instant.
             try? await Task.sleep(nanoseconds: 200_000_000)
-            guard !Task.isCancelled else { return }
+            guard isCurrent(requestID) else { return }
             let found = await env.catalog.search(q)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { suggestions = found }
+            guard isCurrent(requestID) else { return }
+            suggestions = found
         }
     }
 
@@ -505,13 +509,9 @@ struct DiscoverView: View {
     private func consumePendingSearch() {
         guard let pending = nav.pendingSearchQuery else { return }
         nav.pendingSearchQuery = nil
-        let previous = query
         query = pending
         searchFocused = false
-        // A changed multi-character query uses the normal debouncer once. An identical
-        // query (or an explicit one-character title) still needs a fresh search.
-        if previous == pending || pending.count < 2 { triggerSearch() }
-        else { rememberSearch(pending) }
+        triggerSearch()
     }
 
     private func onAppear() async {
@@ -519,35 +519,56 @@ struct DiscoverView: View {
         if state == .noKey && hasTMDBKey { state = .idle }
     }
 
-    private func debounceSearch() {
+    /// Manual, typed, and AI searches all supersede the preceding request.
+    /// Cancellation alone is insufficient because providers may still return results.
+    private func beginSearchRequest() -> UUID {
         searchTask?.cancel()
+        suggestTask?.cancel()
+        searchTask = nil
+        suggestTask = nil
+        suggestions = []
+        correctedQuery = nil
+        aiSearching = false
+        aiError = nil
+        let id = UUID()
+        searchRequestID = id
+        return id
+    }
+
+    private func isCurrent(_ id: UUID) -> Bool {
+        searchRequestID == id && !Task.isCancelled
+    }
+
+    private func debounceSearch() {
+        let id = beginSearchRequest()
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard q.count >= 2 else {
-            if q.isEmpty { state = .idle; results = [] }
+            if q.isEmpty { results = [] }
+            state = .idle
             return
         }
+        debounceSuggest(q, requestID: id)
         searchTask = Task {
             try? await Task.sleep(nanoseconds: 450_000_000)
-            guard !Task.isCancelled else { return }
-            await runSearch(q)
+            guard isCurrent(id) else { return }
+            await runSearch(q, requestID: id)
         }
     }
 
     private func triggerSearch() {
-        searchTask?.cancel()
-        suggestTask?.cancel()
-        suggestions = []
+        let id = beginSearchRequest()
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         rememberSearch(q)
-        Task { await runSearch(q) }
+        searchTask = Task { await runSearch(q, requestID: id) }
     }
 
-    private func runSearch(_ q: String) async {
-        guard !q.isEmpty else { state = .idle; return }
+    private func runSearch(_ q: String, requestID: UUID) async {
+        guard isCurrent(requestID) else { return }
+        guard !q.isEmpty else { results = []; state = .idle; return }
         if !env.tmdb.hasKey { state = .noKey; return }
         state = .searching
-        correctedQuery = nil
         let found = await env.catalog.search(q)
+        guard isCurrent(requestID) else { return }
         if !found.isEmpty {
             results = found
             state = .results
@@ -556,6 +577,7 @@ struct DiscoverView: View {
         // No results — try typo-tolerant corrections before giving up.
         for candidate in SearchCorrector.corrections(for: q) {
             let retry = await env.catalog.search(candidate)
+            guard isCurrent(requestID) else { return }
             if !retry.isEmpty {
                 results = retry
                 correctedQuery = candidate
@@ -567,26 +589,35 @@ struct DiscoverView: View {
         state = .empty
     }
 
-    private func runAISearch() async {
+    private func triggerAISearch() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard q.count >= 2 else { return }
         guard AISearchService.isConfigured else {
             aiError = "Choose and connect an AI provider in Settings → AI Search. Local library search is available without an account."
             return
         }
-        searchTask?.cancel(); suggestTask?.cancel(); suggestions = []
+        let id = beginSearchRequest()
         searchFocused = false
         aiSearching = true
         state = .searching
         rememberSearch(q)
+        searchTask = Task { await runAISearch(q, requestID: id) }
+    }
+
+    private func runAISearch(_ q: String, requestID: UUID) async {
+        guard isCurrent(requestID) else { return }
+        defer {
+            if isCurrent(requestID) { aiSearching = false }
+        }
         do {
             let found = try await env.aiSearch.search(q)
+            guard isCurrent(requestID) else { return }
             results = found
             state = found.isEmpty ? .empty : .results
         } catch {
+            guard isCurrent(requestID) else { return }
             aiError = (error as? LocalizedError)?.errorDescription ?? "AI search failed."
             state = results.isEmpty ? .idle : .results
         }
-        aiSearching = false
     }
 }

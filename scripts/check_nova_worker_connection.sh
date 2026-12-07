@@ -6,7 +6,7 @@ trap 'rm -rf "$scratch"' EXIT
 cat > "$scratch/main.swift" <<'SWIFT'
 import Foundation
 
-enum NovaIdentifiers { enum WorkerPath { static let health = "health" } }
+enum NovaIdentifiers { enum WorkerPath { static let health = "health"; static let titles = "titles" } }
 
 let hosted = NovaWorkerConfiguration.defaultBaseURL
 precondition(NovaWorkerConfiguration.credentialEndpoint("") == hosted)
@@ -30,6 +30,24 @@ let body = try JSONDecoder().decode([String: String].self, from: enrollment.http
 precondition(body == ["code": "0137"])
 for bad in ["123", "12345", "１２３４", "1 23", "abcd"] {
     precondition((try? NovaFamilyAccess.unlockRequest(code: bad)) == nil)
+}
+let protectedAddress = "https://private.example/nova"
+precondition(NovaWorkerConfiguration.routingBase(savedAddress: protectedAddress, boundEndpoint: nil, preferHosted: false).absoluteString == hosted)
+precondition(NovaWorkerConfiguration.routingBase(savedAddress: protectedAddress, boundEndpoint: protectedAddress, preferHosted: false).absoluteString == protectedAddress)
+precondition(NovaWorkerConfiguration.routingBase(savedAddress: protectedAddress, boundEndpoint: protectedAddress, preferHosted: true).absoluteString == hosted)
+precondition(NovaWorkerConfiguration.routingBase(savedAddress: protectedAddress, boundEndpoint: "https://other.example/nova", preferHosted: false).absoluteString == hosted)
+let search = try NovaWorkerConfiguration.titlesRequest(base: URL(string: hosted)!, query: " space movies ", mode: nil, count: nil,
+    headers: ["Authorization": "Bearer synthetic-only"])
+precondition(search.url?.absoluteString == hosted + "/titles")
+precondition(search.httpMethod == "POST" && search.cachePolicy == .reloadIgnoringLocalCacheData)
+precondition(search.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-only")
+let searchBody = try JSONDecoder().decode([String: String].self, from: search.httpBody!)
+precondition(searchBody == ["query": "space movies"])
+let collection = try NovaWorkerConfiguration.titlesRequest(base: URL(string: hosted)!, query: "two", mode: "collections", count: 500, headers: [:])
+let collectionBody = try JSONSerialization.jsonObject(with: collection.httpBody!) as? [String: Any]
+precondition(collectionBody?["mode"] as? String == "collections" && collectionBody?["count"] as? Int == 8)
+for invalid in [" ", String(repeating: "🎬", count: 1_001)] {
+    precondition((try? NovaWorkerConfiguration.titlesRequest(base: URL(string: hosted)!, query: invalid, mode: nil, count: nil, headers: [:])) == nil)
 }
 let granted = Data("""
 {"token":"example-test-only-token","expiresAt":"2027-01-01T00:00:00.123Z"}

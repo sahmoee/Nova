@@ -32,6 +32,12 @@ struct StreamPickerView: View {
     @State private var state: ViewState = .loading
     @State private var resolvingStreamID: String?
     @State private var playable: MediaItem?
+    @State private var playingStream: StreamOption?
+    @State private var rememberedPlayingID: UUID?
+    @State private var pendingSourceRecovery = false
+    @State private var remainingRecoveryAttempts = 2
+    @State private var resumingAfterReplacement = false
+    @State private var unusableResolvedURLs: Set<URL> = []
     @State private var showAddonsSetup = false
     @State private var addonProgress: [UUID: AddonStreamProgress] = [:]
     @State private var loadTask: Task<Void, Never>?
@@ -90,16 +96,26 @@ struct StreamPickerView: View {
                 }
             }
         }
-        .novaFullScreenCover(item: $playable) { item in
-            // Present the player as a full-screen cover so no tab bar, sidebar,
-            // or mini-bar remains visible during playback on any platform.
+        .novaFullScreenCover(item: $playable, onDismiss: playbackClosed) { item in
             NavigationStack {
                 PlayerView(item: item, series: catalog.isSeries ? catalog : nil, onStreamExpired: {
+                    pendingSourceRecovery = false
                     showingManualSources = true
-                    // The viewer can return while an otherwise valid source
-                    // is still opening; only known resolution errors mark it dead.
                     sourceNotice = nil
                     state = .loaded
+                }, autoResume: resumingAfterReplacement, onSourceRejected: { reason in
+                    guard playable?.id == item.id, let stream = playingStream else { return }
+                    markDead(stream)
+                    unusableResolvedURLs.insert(item.playbackURL)
+                    sourceNotice = reason
+                    pendingSourceRecovery = true
+                    playable = nil
+                }, onSourceVerified: {
+                    guard playable?.id == item.id, rememberedPlayingID != item.id,
+                          let stream = playingStream else { return }
+                    rememberedPlayingID = item.id
+                    env.library.add(item)
+                    StreamHistoryStore.shared.record(stream, catalogKey: catalog.contentID.stableKey, episode: epRef)
                 })
             }
         }
@@ -154,7 +170,7 @@ struct StreamPickerView: View {
                                 width: Theme.scaled(92, min: 64),
                                 height: Theme.scaled(138, min: 96), title: catalog.title)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(openingAutomatically ? "Starting playback" : automaticPlaybackRequested ? "Finding the best source" : "Finding sources")
+                        Text(openingAutomatically ? (resumingAfterReplacement ? "Trying another source" : "Starting playback") : automaticPlaybackRequested ? "Finding the best source" : "Finding sources")
                             .font(.appFont(15, weight: .semibold))
                             .foregroundStyle(Theme.Colors.textSecondary)
                         Text(titleLine)
@@ -935,15 +951,22 @@ struct StreamPickerView: View {
         cancelWork()
         let generation = loadGeneration
         deadStreamIDs.removeAll()
+        unusableResolvedURLs.removeAll()
+        pendingSourceRecovery = false
         sourceNotice = nil
         userChoseSource = false
         loadTask = Task { await load(generation: generation) }
     }
 
-    private func startPlayback(_ stream: StreamOption, automatically: Bool = false) {
+    private func startPlayback(_ stream: StreamOption, automatically: Bool = false, recovering: Bool = false) {
         guard resolvingStreamID == nil, playable == nil else { return }
         userChoseSource = true
-        sourceNotice = nil
+        if !recovering {
+            remainingRecoveryAttempts = 2
+            pendingSourceRecovery = false
+            sourceNotice = nil
+        }
+        resumingAfterReplacement = recovering
         openingAutomatically = automatically
         let generation = UUID()
         resolutionGeneration = generation
@@ -1015,21 +1038,62 @@ struct StreamPickerView: View {
                 stream: stream, catalog: catalog, episode: episode
             )
             guard !Task.isCancelled, generation == resolutionGeneration else { return }
-            env.library.add(item)
-            // Remember this exact stream (and when) so Resume reuses it and the picker
-            // can mark it "Used … ago".
-            StreamHistoryStore.shared.record(stream,
-                                             catalogKey: catalog.contentID.stableKey,
-                                             episode: epRef)
+            guard !unusableResolvedURLs.contains(item.playbackURL) else {
+                markDead(stream)
+                retryWithNextSource("Another source returned the same unavailable link.")
+                return
+            }
+            playingStream = stream
+            rememberedPlayingID = nil
             showingManualSources = true
             playable = item
         } catch {
             guard !Task.isCancelled, generation == resolutionGeneration else { return }
-            markDead(stream)
+            let message = (error as? LocalizedError)?.errorDescription
+                ?? "Couldn’t open that source. Choose another source or refresh the list."
+            if let known = error as? StreamResolveError {
+                switch known {
+                case .expiredLink, .notCached, .noPlayableURL, .fileNotFound, .unsupportedStream:
+                    markDead(stream)
+                    retryWithNextSource(message)
+                    return
+                case .debridUnavailable, .torrentFailed, .underlying: break
+                }
+            }
             showingManualSources = true
-            sourceNotice = (error as? LocalizedError)?.errorDescription ?? "Couldn’t open that source. Choose another source or refresh the list."
+            sourceNotice = message
             state = .loaded
         }
+    }
+
+    private func playbackClosed() {
+        playingStream = nil
+        guard pendingSourceRecovery else { return }
+        pendingSourceRecovery = false
+        retryWithNextSource(sourceNotice ?? "That source couldn’t play this title.")
+    }
+
+    private func retryWithNextSource(_ message: String) {
+        sourceNotice = message
+        showingManualSources = true
+        state = .loaded
+        let preferences = settings.streamPreferences(addonOrder: env.addonStore.addons.map(\.name))
+        let eligible = filteredStreams.filter {
+            !deadStreamIDs.contains($0.id)
+                && !($0.url.map(unusableResolvedURLs.contains) ?? false)
+                && StreamRanker.isAutomaticPlaybackCandidate($0, isSeries: catalog.isSeries, episode: epRef,
+                                                            requireCached: settings.requireCachedStreams,
+                                                            preferences: preferences)
+        }
+        guard remainingRecoveryAttempts > 0,
+              let next = StreamRanker.autoSelect(eligible, preferences: preferences,
+                                                requireCached: settings.requireCachedStreams) else {
+            sourceNotice = message + " Choose another source or refresh to check again."
+            return
+        }
+        remainingRecoveryAttempts -= 1
+        resolvingStreamID = nil
+        startPlayback(next, automatically: true, recovering: true)
     }
 
     /// One batched Real-Debrid check upgrades isCached on streams whose infohash is

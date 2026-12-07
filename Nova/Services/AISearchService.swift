@@ -2,8 +2,8 @@
 //  AISearchService.swift
 //  Nova
 //
-//  Natural-language suggestions use the explicitly selected AI provider.
-//  Subscription requests never fall back to the legacy API-backed service.
+//  Online suggestions use the Unified Worker by default after family enrollment.
+//  Local Search and explicitly saved custom workers remain available.
 //
 //  Expected Worker contract:
 //    POST <workerURL>/titles
@@ -13,21 +13,28 @@
 //  Multi-collection requests add mode/count and receive an additive `collections`
 //  field while retaining the flattened `titles` array for released clients.
 //
-//  The app then resolves those titles to real catalog items via TMDB, so nothing
+//  The app then resolves those titles to real catalog items via TMDB. AI
 //  provider keys stay outside the app. Requests include entered search text and
 //  may include title context for features that the user explicitly invokes.
 //
 
 import Foundation
 
-/// Explicit routing: subscription failures never fall through to the API-backed Worker.
+/// The retired subscription value is retained only to decode older preferences.
 enum AIProvider: String, CaseIterable, Identifiable {
     case chatGPT, worker, local
-    static func selection(storedValue: String?, legacyEndpointConfigured: Bool,
-                          chatGPTSignInSupported: Bool) -> AIProvider {
-        if let storedValue { return AIProvider(rawValue: storedValue) ?? .local }
-        if legacyEndpointConfigured { return .worker }
-        return chatGPTSignInSupported ? .chatGPT : .local
+    static func selection(storedValue: String?, hasFamilyAccess: Bool,
+                          hasCustomWorker: Bool) -> AIProvider {
+        switch storedValue {
+        case AIProvider.local.rawValue: return .local
+        case AIProvider.worker.rawValue: return .worker
+        case AIProvider.chatGPT.rawValue:
+            // A former subscription choice never silently redirects to a custom
+            // origin. A first-party grant confirms existing household enrollment.
+            return hasFamilyAccess ? .worker : .local
+        case nil: return hasFamilyAccess || hasCustomWorker ? .worker : .local
+        default: return .local
+        }
     }
 
     var id: String { rawValue }
@@ -41,11 +48,9 @@ enum AIProvider: String, CaseIterable, Identifiable {
 }
 
 enum AISearchError: LocalizedError, Equatable {
-    case notConfigured
     case requestFailed
     case emptyResponse
     case disabled
-    case subscriptionNotConnected
     case invalidResponse
     case workerAuthorization
     case familyAccessRequired
@@ -54,11 +59,9 @@ enum AISearchError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .notConfigured: return "Choose a valid Nova AI service in Settings ▸ AI Search."
         case .requestFailed: return "Couldn’t reach the selected AI service. Try again or check AI Search settings."
         case .emptyResponse: return "The AI didn't return any suggestions for that."
         case .disabled: return "AI is disabled. Choose an AI provider in Settings or turn off Safe Mode."
-        case .subscriptionNotConnected: return "Connect your ChatGPT subscription in Settings ▸ AI Search."
         case .invalidResponse: return "The selected AI service returned an unexpected response."
         case .workerAuthorization: return "This custom service requires a valid token. Open Advanced service settings."
         case .familyAccessRequired: return "Enter the current family code in Settings › AI & Family to use Nova’s hosted AI."
@@ -91,15 +94,7 @@ final class AISearchService: ObservableObject {
 
     /// Never read iCloud or a restore file as authority to send prompts or credentials.
     static var workerURLString: String {
-        get {
-            if UserDefaults.standard.bool(forKey: useHostedWorkerKey) {
-                return NovaWorkerConfiguration.defaultBaseURL
-            }
-            let stored = UserDefaults.standard.string(forKey: workerURLKey)
-                ?? AppConfig.shared.aiWorkerURL
-                ?? NovaWorkerConfiguration.defaultBaseURL
-            return NovaWorkerConfiguration.credentialEndpoint(stored) ?? stored
-        }
+        workerURL.absoluteString
     }
 
     private static var savedWorkerCredential: NovaWorkerCredential? {
@@ -107,21 +102,24 @@ final class AISearchService: ObservableObject {
         return try? JSONDecoder().decode(NovaWorkerCredential.self, from: data)
     }
 
-    static var workerURL: URL? {
-        guard let base = NovaWorkerConfiguration.baseURL(workerURLString),
-              base.absoluteString == NovaWorkerConfiguration.defaultBaseURL ||
-                savedWorkerCredential?.endpoint == base.absoluteString else { return nil }
-        return base
+    static var workerURL: URL {
+        let defaults = UserDefaults.standard
+        let preference = defaults.string(forKey: providerKey)
+        let address = defaults.string(forKey: workerURLKey) ?? AppConfig.shared.aiWorkerURL
+        return NovaWorkerConfiguration.routingBase(
+            savedAddress: address,
+            boundEndpoint: savedWorkerCredential?.endpoint,
+            preferHosted: defaults.bool(forKey: useHostedWorkerKey) || preference == AIProvider.chatGPT.rawValue
+        )
     }
 
     static var provider: AIProvider {
         get {
-            let localOverride = UserDefaults.standard.string(forKey: workerURLKey) ?? AppConfig.shared.aiWorkerURL
-            let configured = localOverride.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
-            let selection = AIProvider.selection(storedValue: UserDefaults.standard.string(forKey: providerKey),
-                                                 legacyEndpointConfigured: configured,
-                                                 chatGPTSignInSupported: false)
-            return selection == .chatGPT ? .local : selection
+            let saved = UserDefaults.standard.string(forKey: providerKey)
+            if saved == AIProvider.local.rawValue { return .local }
+            if saved == AIProvider.worker.rawValue { return .worker }
+            return AIProvider.selection(storedValue: saved, hasFamilyAccess: hasFamilyAccess,
+                                        hasCustomWorker: workerURL.absoluteString != NovaWorkerConfiguration.defaultBaseURL)
         }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: providerKey) }
     }
@@ -151,7 +149,7 @@ final class AISearchService: ObservableObject {
 
     static var tokenForCurrentWorker: String? {
         guard !UserDefaults.standard.bool(forKey: useHostedWorkerKey),
-              let workerURL, let binding = savedWorkerCredential else { return nil }
+              let binding = savedWorkerCredential else { return nil }
         return binding.token(for: workerURL)
     }
 
@@ -191,13 +189,9 @@ final class AISearchService: ObservableObject {
 
     static var isConfigured: Bool {
         guard !SafeMode.isOn else { return false }
-        switch provider {
-        case .chatGPT: return ChatGPTSession.shared.isConnected
-        case .worker:
-            guard let base = workerURL else { return false }
-            return base.absoluteString != NovaWorkerConfiguration.defaultBaseURL || familyToken(for: base) != nil
-        case .local: return false
-        }
+        guard provider == .worker else { return false }
+        let base = workerURL
+        return base.absoluteString != NovaWorkerConfiguration.defaultBaseURL || familyToken(for: base) != nil
     }
 
     @Published private(set) var lastFallbackReason: String?
@@ -205,13 +199,8 @@ final class AISearchService: ObservableObject {
     /// Explicit checks use no viewing information and do not request generation.
     static func testConnection() async throws {
         guard !SafeMode.isOn else { throw AISearchError.disabled }
-        switch provider {
-        case .local:
-            return
-        case .chatGPT:
-            try await ChatGPTSession.shared.checkAIConnection()
-        case .worker:
-            guard let base = workerURL else { throw AISearchError.notConfigured }
+        if provider == .worker {
+            let base = workerURL
             // Snapshot the endpoint-bound credentials before either suspension.
             let headers = try authHeaders(for: base)
             let health = URLRequest(url: NovaWorkerConfiguration.healthEndpoint(base: base))
@@ -278,37 +267,21 @@ final class AISearchService: ObservableObject {
     }
 
     private static func request(_ query: String, mode: String?, count: Int?) async throws -> AIWorkerResponse {
-        guard !SafeMode.isOn else { throw AISearchError.disabled }
-        switch provider {
-        case .local:
-            throw AISearchError.disabled
-        case .chatGPT:
-            guard ChatGPTSession.shared.isConnected else { throw AISearchError.subscriptionNotConnected }
-            let instructions = mode == "collections"
-                ? "Return only valid JSON with titles: [String] and collections: [{name: String, titles: [String]}]. Create \(count ?? 2) named movie/TV collections, at most 20 titles each. Titles must be real catalog titles."
-                : "Return only valid JSON with titles: [String], containing at most 24 real movie or TV titles in the requested order. No markdown or commentary."
-            let json = try await ChatGPTSession.shared.generatedJSON(prompt: query, instructions: instructions)
-            guard let data = json.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(AIWorkerResponse.self, from: data) else {
-                throw AISearchError.invalidResponse
-            }
-            return decoded
-        case .worker:
-            guard let base = workerURL else { throw AISearchError.notConfigured }
-            let url = NovaWorkerConfiguration.endpoint(base: base, path: NovaIdentifiers.WorkerPath.titles)
-            var request = URLRequest(url: url, timeoutInterval: 30)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            for (key, value) in try authHeaders(for: base) { request.setValue(value, forHTTPHeaderField: key) }
-            request.httpBody = try JSONEncoder().encode(AIWorkerRequest(query: query, mode: mode, count: count))
-            let (data, response) = try await NovaWorkerTransport.session.data(for: request)
-            guard let status = (response as? HTTPURLResponse)?.statusCode else { throw AISearchError.invalidResponse }
-            guard (200..<300).contains(status) else { throw workerFailure(for: status, base: base) }
-            guard let decoded = try? JSONDecoder().decode(AIWorkerResponse.self, from: data) else {
-                throw AISearchError.invalidResponse
-            }
-            return decoded
+        guard !SafeMode.isOn, provider == .worker else { throw AISearchError.disabled }
+        try Task.checkCancellation()
+        let base = workerURL
+        let request = try NovaWorkerConfiguration.titlesRequest(
+            base: base, query: query, mode: mode, count: count, headers: authHeaders(for: base)
+        )
+        let (data, response) = try await NovaWorkerTransport.session.data(for: request)
+        try Task.checkCancellation()
+        guard !SafeMode.isOn, provider == .worker, base == workerURL else { throw AISearchError.disabled }
+        guard let status = (response as? HTTPURLResponse)?.statusCode else { throw AISearchError.invalidResponse }
+        guard status == 200 else { throw workerFailure(for: status, base: base) }
+        guard data.count <= 128_000, let decoded = try? JSONDecoder().decode(AIWorkerResponse.self, from: data) else {
+            throw AISearchError.invalidResponse
         }
+        return decoded
     }
 
     /// Resolves title strings to catalog items via TMDB — in parallel, preserving
@@ -421,7 +394,7 @@ final class AISearchService: ObservableObject {
     /// vague library search still does something useful offline.
     func searchLibrary(_ query: String, in items: [MediaItem]) async -> [MediaItem] {
         lastFallbackReason = nil
-        if Self.provider != .local && !SafeMode.isOn {
+        if Self.isConfigured {
             do {
                 let titles = try await fetchTitles(query)
                 let matched = matchTitles(titles, against: items)
@@ -430,6 +403,8 @@ final class AISearchService: ObservableObject {
             } catch {
                 lastFallbackReason = "\(error.localizedDescription) Showing local keyword results."
             }
+        } else {
+            lastFallbackReason = "Showing local keyword results."
         }
         // Fallback: local keyword match against title/series.
         return localKeywordMatch(query, in: items)
@@ -701,12 +676,6 @@ final class AISearchService: ObservableObject {
     func run(_ capability: Capability, userText: String, limit: Int = 24) async throws -> [CatalogItem] {
         try await resolveTitles(for: capability.instruction(for: userText), limit: limit)
     }
-}
-
-private struct AIWorkerRequest: Codable {
-    let query: String
-    let mode: String?
-    let count: Int?
 }
 
 private struct AIWorkerCollectionResponse: Codable {

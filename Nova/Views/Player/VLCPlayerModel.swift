@@ -14,9 +14,6 @@
 
 import Foundation
 import SwiftUI
-#if os(macOS)
-import AppKit
-#endif
 #if canImport(VLCKitSPM)
 import VLCKitSPM
 #endif
@@ -133,11 +130,6 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
         #if canImport(VLCKitSPM)
         // Don't restart if already running (guards against duplicate start calls).
         guard !isActive else { return }
-        #if os(macOS)
-        // Starting without a mounted drawable makes libVLC open video without
-        // a rendering target; assigning it after playback starts is too late.
-        guard let drawable = mediaPlayer.drawable as? NSView, drawable.window != nil else { return }
-        #endif
         isActive = true
         // Ensure any other player is stopped — only one plays at a time.
         PlaybackCoordinator.shared.activate(self)
@@ -177,6 +169,8 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
         let saved = progressStore?.resumePosition(for: item) ?? 0
         let initialProgress = (item.duration ?? 0) > 0 ? saved / (item.duration ?? 1) : 0
         NowPlayingStore.shared.begin(item, initialProgress: initialProgress)
+        SystemNowPlaying.update(item: item, player: self)
+        audioDelay = AudioSyncMemory.offset(for: item)
         // VLC reports readiness asynchronously via delegate callbacks.
         #else
         state = .failed("VLC playback engine unavailable in this build.")
@@ -200,6 +194,7 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
         checkpointProgress()
         scrobble(.stop)
         NowPlayingStore.shared.clear()
+        SystemNowPlaying.clear()
         #if canImport(VLCKitSPM)
         mediaPlayer.stop()
         mediaPlayer.delegate = nil
@@ -245,6 +240,7 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
         } else {
             mediaPlayer.play()
         }
+        SystemNowPlaying.update(item: item, player: self)
         #endif
     }
 
@@ -256,6 +252,7 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
         // normalized `position` can round noticeably on long movies.
         mediaPlayer.time = VLCTime(int: Int32(clamped * 1_000))
         currentTime = clamped
+        SystemNowPlaying.update(item: item, player: self)
         #endif
     }
 
@@ -353,6 +350,16 @@ final class VLCPlayerModel: NSObject, ObservableObject, StoppablePlayer {
 
     /// Live subtitle timing offset in seconds (+ = subtitles appear later). Applies to
     /// VLC immediately and remembers the value on the item via the library store.
+    /// Audio delay in seconds for this title; positive delays sound, negative advances it.
+    @Published var audioDelay: Double = 0 {
+        didSet {
+            #if canImport(VLCKitSPM)
+            mediaPlayer.currentAudioPlaybackDelay = Int(audioDelay * 1_000_000)
+            #endif
+            AudioSyncMemory.set(audioDelay, for: item)
+        }
+    }
+
     @Published var subtitleDelay: Double = 0 {
         didSet {
             #if canImport(VLCKitSPM)

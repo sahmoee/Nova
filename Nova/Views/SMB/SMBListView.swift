@@ -15,8 +15,6 @@ import Combine
 struct SMBListView: View {
     @ObservedObject private var model = SMBSharesModel.shared
     @State private var showingAdd = false
-    @State private var editingShare: SMBShare?
-    @State private var serverAddress = ""
     // Share pending delete confirmation, so a stray tap can't remove it.
     @State private var pendingDelete: SMBShare?
 
@@ -65,19 +63,6 @@ struct SMBListView: View {
                 ToastCenter.shared.show("Added \(newShare.displayName)", systemImage: "externaldrive.fill.badge.plus")
             }
         }
-        .alert("Edit Server Address", isPresented: Binding(
-            get: { editingShare != nil },
-            set: { if !$0 { editingShare = nil } }
-        ), presenting: editingShare) { share in
-            TextField("Server address", text: $serverAddress)
-            Button("Save") {
-                model.changeHost(of: share, to: serverAddress)
-            }
-            .disabled(Self.validHost(serverAddress) == nil)
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("Use another address for this same server. Nova keeps its saved sign-in, share, and folder.")
-        }
         // Destructive confirmation before deleting a saved share (also clears its
         // Keychain password), so a stray tap on the trash icon is recoverable.
         .alert("Delete Share?",
@@ -92,15 +77,6 @@ struct SMBListView: View {
         } message: { share in
             Text("“\(share.displayName)” and its saved password will be removed.")
         }
-    }
-
-    fileprivate static func validHost(_ raw: String) -> String? {
-        guard let parsed = SMBURLParser.parse(raw), parsed.share == nil,
-              !parsed.host.isEmpty,
-              parsed.host.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
-                  || (97...122).contains($0) || [45, 46, 58, 91, 93].contains($0) })
-        else { return nil }
-        return parsed.host
     }
 
     private func shareRow(_ share: SMBShare) -> some View {
@@ -138,19 +114,6 @@ struct SMBListView: View {
                     .padding(Theme.Spacing.sm)
                     .contentShape(Rectangle())
                     .accessibilityLabel("Run Diagnostics")
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                serverAddress = share.host
-                editingShare = share
-            } label: {
-                Image(systemName: "pencil")
-                    .font(.appFont(22))
-                    .foregroundStyle(Theme.Colors.accent)
-                    .padding(Theme.Spacing.sm)
-                    .contentShape(Rectangle())
-                    .accessibilityLabel("Edit Server Address")
             }
             .buttonStyle(.plain)
 
@@ -245,7 +208,7 @@ struct SMBAddView: View {
                             .onTapGesture { focusedField = .server }
                             .accessibilityAddTraits(.isButton)
                         Text(connectionRoute == .tailscale
-                             ? "Enter the Tailscale device name, preferably its full MagicDNS name ending in .ts.net. Nova will also upgrade a Tailscale IP to its name when DNS provides one."
+                             ? "Enter the Tailscale device name, preferably its full MagicDNS name ending in .ts.net. If that name doesn’t resolve, enter the Tailscale IP shown for that same computer."
                              : "Enter a local network name or IP. Nova retains this as a fallback when no Tailscale name can be resolved.")
                             .font(.appFont(15))
                             .foregroundStyle(Theme.Colors.textTertiary)
@@ -402,7 +365,6 @@ final class SMBSharesModel: ObservableObject {
         encoder.outputFormatting = [.prettyPrinted]
         load()
         mergeFromCloud()
-        Task { [weak self] in await self?.preferTailscaleNames() }
 
         CloudSync.shared.externalChange
             .receive(on: RunLoop.main)
@@ -440,19 +402,6 @@ final class SMBSharesModel: ObservableObject {
         }
     }
 
-    /// Retroactively replaces Tailscale IPs with stable MagicDNS names. Share IDs
-    /// stay unchanged, so their Keychain passwords remain attached.
-    private func preferTailscaleNames() async {
-        for share in shares {
-            let resolved = await SMBHostResolver.preferredHost(for: share.host)
-            guard SMBHostResolver.isTailscaleName(resolved), resolved != share.host,
-                  let index = shares.firstIndex(where: { $0.id == share.id && $0.host == share.host })
-            else { continue }
-            shares[index].host = resolved
-            persist()
-        }
-    }
-
     func add(_ share: SMBShare, password: String) {
         shares.append(share)
         // Store password securely; never persisted in JSON. Surface a failure so a
@@ -464,14 +413,6 @@ final class SMBSharesModel: ObservableObject {
                 NovaLog.network.error("Failed to save SMB password to Keychain: \(String(describing: error), privacy: .public)")
             }
         }
-        persist()
-    }
-
-    func changeHost(of share: SMBShare, to rawAddress: String) {
-        guard let host = SMBListView.validHost(rawAddress),
-              let index = shares.firstIndex(where: { $0.id == share.id && $0.host == share.host }),
-              shares[index].host != host else { return }
-        shares[index].host = host
         persist()
     }
 

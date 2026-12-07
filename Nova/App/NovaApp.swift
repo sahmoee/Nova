@@ -113,6 +113,9 @@ struct NovaApp: App {
                     NovaAppDelegate.environment = environment
                     #endif
                 }
+                #if os(iOS)
+                .overlay { NovaWatchSyncView(library: environment.library) }
+                #endif
                 .environmentObject(environment)
                 .environmentObject(environment.library)
                 .environmentObject(environment.progress)
@@ -123,6 +126,9 @@ struct NovaApp: App {
                     Task { await environment.novaTracker.sync() }
                 }
         }
+        #if os(macOS)
+        .commands { NovaPlaybackCommands() }
+        #endif
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
                 CloudSync.shared.pull()

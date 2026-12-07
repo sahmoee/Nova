@@ -48,6 +48,21 @@ import Foundation
         check(SonarrDashboardPolicy.filterEpisodes(episodes, days: 1, monitoring: .all, files: .all, now: today, calendar: calendar).map(\.id) == [1, 4], "Local DST calendar today and stable order")
         check(SonarrDashboardPolicy.filterEpisodes(episodes, days: 7, monitoring: .monitored, files: .missing, now: today, calendar: calendar).map(\.id) == [1, 3], "Calendar combined filters")
         check(SonarrDashboardPolicy.filterEpisodes(episodes, days: 30, monitoring: .unmonitored, files: .available, now: today, calendar: calendar).map(\.id) == [4], "Unmonitored available filter")
+        do {
+            let now = Date(timeIntervalSince1970: 2_000_000)
+            let aired = Date(timeIntervalSince1970: 1_000_000), future = Date(timeIntervalSince1970: 3_000_000)
+            let eps = [
+                SonarrEpisode(id: 1, seriesId: 9, seasonNumber: 2, episodeNumber: 3, title: "B", airDateUtc: aired, hasFile: false, monitored: true),
+                SonarrEpisode(id: 2, seriesId: 9, seasonNumber: 1, episodeNumber: 1, title: "A", airDateUtc: aired, hasFile: false, monitored: true),
+                SonarrEpisode(id: 3, seriesId: 9, seasonNumber: 1, episodeNumber: 2, title: "Has file", airDateUtc: aired, hasFile: true, monitored: true),
+                SonarrEpisode(id: 4, seriesId: 9, seasonNumber: 1, episodeNumber: 4, title: "Future", airDateUtc: future, hasFile: false, monitored: true),
+                SonarrEpisode(id: 5, seriesId: 9, seasonNumber: 0, episodeNumber: 1, title: "Special", airDateUtc: aired, hasFile: false, monitored: true),
+                SonarrEpisode(id: 6, seriesId: 9, seasonNumber: 1, episodeNumber: 5, title: "Unmonitored", airDateUtc: aired, hasFile: false, monitored: false),
+            ]
+            let groups = SonarrDashboardPolicy.missingBySeason(eps, now: now)
+            check(groups.map(\.season) == [1, 2], "Missing grouped by season, specials excluded")
+            check(groups.first?.episodes.map(\.id) == [2], "Only aired monitored episodes without files")
+        }
         print("Sonarr dashboard checks passed: \(count)")
     }
 }

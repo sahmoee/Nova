@@ -51,63 +51,60 @@ enum SMBURLParser {
     }
 }
 
-/// Prefers a Tailscale MagicDNS identity while retaining the entered host as a
-/// reconnect-safe fallback. Reverse DNS never runs on the UI thread.
+/// Keep explicitly configured routes intact. In particular, never replace an
+/// owner's known Tailscale IP with a reverse-DNS guess that may not resolve on
+/// a different device or may identify a different endpoint.
 enum SMBHostResolver {
-    static func preferredHost(for host: String) async -> String {
-        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isIPAddress(trimmed) else { return trimmed.lowercased() }
-        return await Task.detached(priority: .utility) {
-            reverseTailscaleName(for: trimmed) ?? trimmed
-        }.value
-    }
-
     static func isTailscaleName(_ host: String) -> Bool {
-        host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")).hasSuffix(".ts.net")
+        host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .hasSuffix(".ts.net")
     }
 
-    private static func isIPAddress(_ host: String) -> Bool {
-        var ipv4 = in_addr()
-        var ipv6 = in6_addr()
-        return host.withCString { inet_pton(AF_INET, $0, &ipv4) == 1 || inet_pton(AF_INET6, $0, &ipv6) == 1 }
+    static func endpointURL(for enteredHost: String) -> URL? {
+        let value = enteredHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        func validV6(_ host: String) -> Bool {
+            var address = in6_addr()
+            return host.withCString { inet_pton(AF_INET6, $0, &address) } == 1
+        }
+        func validPort(_ port: Substring) -> Bool {
+            !port.isEmpty && port.utf8.allSatisfy { (48...57).contains($0) }
+                && Int(port).map { (1...65535).contains($0) } == true
+        }
+
+        if validV6(value) { return URL(string: "smb://[\(value)]") }
+        if value.hasPrefix("["), let close = value.firstIndex(of: "]") {
+            guard validV6(String(value[value.index(after: value.startIndex)..<close])) else { return nil }
+            let suffix = value[value.index(after: close)...]
+            guard suffix.isEmpty || (suffix.hasPrefix(":") && validPort(suffix.dropFirst())) else { return nil }
+            return URL(string: "smb://\(value)")
+        }
+
+        // Accept a host with an optional explicit port, not URL credentials,
+        // alternate hosts, user data, paths, queries or fragments.
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard let host = parts.first, !host.isEmpty, parts.count <= 2,
+              parts.count == 1 || validPort(parts[1]),
+              host.utf8.allSatisfy({
+                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                      || $0 == 45 || $0 == 46 || $0 == 95
+              }) else { return nil }
+        return URL(string: "smb://\(value)")
     }
 
-    private static func reverseTailscaleName(for host: String) -> String? {
-        var storage = sockaddr_storage()
-        var length: socklen_t = 0
-        if host.withCString({ pointer in
-            withUnsafeMutablePointer(to: &storage) { rawStorage in
-                rawStorage.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { address in
-                    address.pointee.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                    address.pointee.sin_family = sa_family_t(AF_INET)
-                    length = socklen_t(MemoryLayout<sockaddr_in>.size)
-                    return inet_pton(AF_INET, pointer, &address.pointee.sin_addr)
-                }
-            }
-        }) != 1 {
-            guard host.withCString({ pointer in
-                withUnsafeMutablePointer(to: &storage) { rawStorage in
-                    rawStorage.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { address in
-                        address.pointee.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-                        address.pointee.sin6_family = sa_family_t(AF_INET6)
-                        length = socklen_t(MemoryLayout<sockaddr_in6>.size)
-                        return inet_pton(AF_INET6, pointer, &address.pointee.sin6_addr)
-                    }
-                }
-            }) == 1 else { return nil }
+    static func isNameResolutionFailure(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && [NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(ns.code) {
+            return true
         }
-
-        var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-        let result = withUnsafePointer(to: &storage) { rawStorage in
-            rawStorage.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
-                getnameinfo(address, length, &name, socklen_t(name.count), nil, 0, NI_NAMEREQD)
-            }
-        }
-        guard result == 0 else { return nil }
-        let bytes = name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-        let resolved = String(decoding: bytes, as: UTF8.self)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            .lowercased()
-        return isTailscaleName(resolved) ? resolved : nil
+        // libsmb2 may surface a DNS failure as generic POSIX EIO. Never classify
+        // by that numeric code alone: it also represents unrelated failures.
+        let text = ns.localizedDescription.lowercased()
+        return text.contains("can not resolve into ipv4/v6")
+            || text.contains("cannot resolve into ipv4/v6")
+            || text.contains("name or service not known")
+            || text.contains("nodename nor servname provided")
+            || text.contains("temporary failure in name resolution")
     }
 }

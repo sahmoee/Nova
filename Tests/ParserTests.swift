@@ -147,6 +147,19 @@ final class SMBURLParserTests: XCTestCase {
                        SMBURLParser.Parsed(host: "server-mac.example-tailnet.ts.net", share: "Media", path: nil))
         XCTAssertTrue(SMBHostResolver.isTailscaleName("server-mac.example-tailnet.ts.net"))
         XCTAssertFalse(SMBHostResolver.isTailscaleName("192.168.1.10"))
+        XCTAssertEqual(SMBHostResolver.endpointURL(for: " 100.100.100.100 ")?.host, "100.100.100.100")
+        XCTAssertEqual(SMBHostResolver.endpointURL(for: "fd7a:115c:a1e0::12")?.absoluteString, "smb://[fd7a:115c:a1e0::12]")
+        XCTAssertNil(SMBHostResolver.endpointURL(for: "expected.example@elsewhere.example"))
+        XCTAssertNil(SMBHostResolver.endpointURL(for: "expected.example/path"))
+        XCTAssertEqual(SMBHostResolver.endpointURL(for: "expected.example:445")?.port, 445)
+        XCTAssertNil(SMBHostResolver.endpointURL(for: "expected.example:70000"))
+        let dns = NSError(domain: NSPOSIXErrorDomain, code: 5, userInfo: [
+            NSLocalizedDescriptionKey: "Invalid address:test.example.ts.net Can not resolve into IPv4/v6."
+        ])
+        XCTAssertTrue(SMBHostResolver.isNameResolutionFailure(dns))
+        XCTAssertTrue(SMBHostResolver.isNameResolutionFailure(URLError(.cannotFindHost)))
+        XCTAssertFalse(SMBHostResolver.isNameResolutionFailure(NSError(domain: NSPOSIXErrorDomain, code: 5)))
+        XCTAssertFalse(SMBHostResolver.isNameResolutionFailure(URLError(.timedOut)))
     }
 }
 

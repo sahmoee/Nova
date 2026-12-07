@@ -457,7 +457,7 @@ final class BackupManager: ObservableObject {
 
         // Sources + addons: copy the raw JSON files if present.
         snap.smbSharesJSON = readSupportFile("smb_shares.json")
-        snap.addonsJSON = readSupportFile("addons.json")
+        snap.addonsJSON = AddonInventoryRestorePolicy.sanitizedData(readSupportFile("addons.json"))
         // Live TV sources (with any usernames/passwords) go in full — the iCloud
         // snapshot lives only in the user's private iCloud. Credentials are held in
         // the Keychain, so write them back inline for the snapshot.
@@ -559,9 +559,6 @@ final class BackupManager: ObservableObject {
         if contents.contains(.sources), let data = snap.liveTVJSON {
             CloudSync.shared.setData(LiveTVSource.migratingCredentialsToKeychain(data),
                                      forKey: LiveTVSourceStore.cloudKey)
-        }
-        if contents.contains(.addons), let data = snap.addonsJSON {
-            CloudSync.shared.setData(data, forKey: "cloud.addons")
         }
         CloudSync.shared.flush()
         NovaLog.sync.info("Restored backup snapshot from \(snap.deviceName, privacy: .public)")
@@ -797,7 +794,7 @@ final class BackupManager: ObservableObject {
                 : liveTVJSONStrippingCredentials(liveTV)
         }
         if contents.contains(.addons) {
-            snap.addonsJSON = readSupportFile("addons.json")
+            snap.addonsJSON = AddonInventoryRestorePolicy.sanitizedData(readSupportFile("addons.json"))
         }
         if contents.contains(.secrets) {
             let shareIDs = smbShareIDs(from: snap.smbSharesJSON ?? readSupportFile("smb_shares.json"))
@@ -1097,9 +1094,12 @@ final class BackupManager: ObservableObject {
             UserDefaults.standard.set(sanitized, forKey: "livetv.sources.v1")
             CloudSync.shared.setData(sanitized, forKey: LiveTVSourceStore.cloudKey)
         }
-        if contents.contains(.addons), let addons = snap.addonsJSON {
-            writeSupportFile("addons.json", addons)
-            CloudSync.shared.setData(addons, forKey: "cloud.addons")
+        if contents.contains(.addons),
+           let safe = AddonInventoryRestorePolicy.sanitizedData(snap.addonsJSON),
+           let list = try? JSONDecoder().decode([InstalledAddon].self, from: safe) {
+            writeSupportFile("addons.json", safe)
+            CloudSync.shared.setData(safe, forKey: "cloud.addons")
+            CloudSync.shared.setBool(list.isEmpty, forKey: "cloud.addons.explicitEmpty.v1")
         }
         if contents.contains(.secrets) {
             for (account, value) in snap.secrets where NovaPortableAISettings.allowsBackupSecret(account) {

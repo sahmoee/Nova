@@ -105,7 +105,8 @@ final class PlaybackProgressStore: ObservableObject {
             if let existing = checkpoints[name], existing.revision >= revision { continue }
             let checkpoint = CloudPlaybackSync.Checkpoint(
                 position: item.lastPlayedPosition, duration: MediaReliabilityPolicy.validDuration(item.duration),
-                lastPlayed: item.lastPlayedDate, revision: revision, operation: item.id)
+                lastPlayed: item.lastPlayedDate, revision: revision, operation: item.id,
+                manualWatchedAt: item.manualWatchedAt, isLegacyAmbiguousPlayback: item.isLegacyAmbiguousPlayback)
             checkpoints[name] = checkpoint
             addHistoryEvent(for: item, name: name, checkpoint: checkpoint, into: &checkpoints)
         }
@@ -179,6 +180,11 @@ final class PlaybackProgressStore: ObservableObject {
         guard item.playbackFreshness <= checkpoint.revision.timeIntervalSince1970 else { return }
         item.lastPlayedPosition = checkpoint.position
         item.lastPlayedDate = checkpoint.lastPlayed
+        item.manualWatchedAt = checkpoint.manualWatchedAt
+        let legacyAmbiguity = checkpoint.isLegacyAmbiguousPlayback ?? MediaItem.matchesLegacyWatchSentinel(
+            position: checkpoint.position, duration: checkpoint.duration, date: checkpoint.lastPlayed)
+        if item.isLegacyAmbiguousPlayback && !legacyAmbiguity { item.duration = nil }
+        item.isLegacyAmbiguousPlayback = legacyAmbiguity
         item.playbackRevision = checkpoint.revision.timeIntervalSince1970
         if let duration = MediaReliabilityPolicy.validDuration(checkpoint.duration) {
             item.duration = duration
@@ -193,7 +199,8 @@ final class PlaybackProgressStore: ObservableObject {
             position: item.lastPlayedPosition, duration: item.duration,
             lastPlayed: item.lastPlayedDate,
             revision: item.playbackFreshness > 0 ? Date(timeIntervalSince1970: item.playbackFreshness) : Date(),
-            operation: UUID())
+            operation: UUID(), manualWatchedAt: item.manualWatchedAt,
+            isLegacyAmbiguousPlayback: item.isLegacyAmbiguousPlayback)
         let name = CloudPlaybackSync.recordName(for: item.contentKey)
         var changes = [name: checkpoint]
         addHistoryEvent(for: item, name: name, checkpoint: checkpoint, into: &changes)
@@ -202,7 +209,8 @@ final class PlaybackProgressStore: ObservableObject {
 
     private func addHistoryEvent(for item: MediaItem, name: String, checkpoint: CloudPlaybackSync.Checkpoint,
                                  into changes: inout [String: CloudPlaybackSync.Checkpoint]) {
-        guard let played = item.lastPlayedDate, !item.hasResumePoint,
+        guard item.manualWatchedAt == nil, !item.isLegacyAmbiguousPlayback,
+              let played = item.lastPlayedDate, !item.hasResumePoint,
               item.isWatched || item.lastPlayedPosition == 0 else { return }
         var event = checkpoint
         event.historyTitle = name
@@ -223,8 +231,8 @@ final class PlaybackProgressStore: ObservableObject {
     }
 
     /// Records the exact current position for the matching persisted library item.
-    /// Progress is cleared only when playback actually reaches the end; pausing late
-    /// in a title still resumes at that late timestamp.
+    /// A terminal checkpoint retains the measured runtime for Watch Stats,
+    /// but isn't resumable; pausing late still resumes at that exact timestamp.
     func save(position: TimeInterval, duration: TimeInterval?, for item: MediaItem) {
         write(position: position, duration: duration, for: item, immediate: true)
     }
@@ -242,26 +250,11 @@ final class PlaybackProgressStore: ObservableObject {
         }
         guard var persisted = persistedItem(matching: item) else { return }
 
-        if let duration = MediaReliabilityPolicy.validDuration(duration)
-            ?? MediaReliabilityPolicy.validDuration(persisted.duration) {
-            persisted.duration = duration
-            // Completion callbacks save the full duration. Do not use a broad
-            // percentage threshold here: stopping at 91% or 98% must still resume at
-            // the precise checkpoint. Allow only sub-second end-time variance.
-            if position >= max(duration - 0.75, 0) {
-                persisted.lastPlayedPosition = 0
-                persisted.lastPlayedDate = Date()
-                library.updateProgress(persisted, immediate: true)
-                return
-            }
-        }
-
-        persisted.lastPlayedPosition = position
-        persisted.lastPlayedDate = Date()
-        library.updateProgress(persisted, immediate: immediate)
+        let reachedEnd = persisted.recordPlayback(position: position, duration: duration, at: Date())
+        library.updateProgress(persisted, immediate: immediate || reachedEnd)
         // LibraryStore restores its durable copy on a write error. Only use a frame
         // once the exact checkpoint is present after its normal persistence path.
-        if let captureStill, let saved = library.item(id: persisted.id), saved.hasResumePoint,
+        if !reachedEnd, let captureStill, let saved = library.item(id: persisted.id), saved.hasResumePoint,
            saved.lastPlayedPosition == position, saved.lastPlayedDate == persisted.lastPlayedDate {
             captureStill(saved)
         }
@@ -288,8 +281,7 @@ final class PlaybackProgressStore: ObservableObject {
     /// Clears progress for a single item (the "Start Over" action).
     func reset(for item: MediaItem) {
         guard var persisted = persistedItem(matching: item) else { return }
-        persisted.lastPlayedPosition = 0
-        persisted.lastPlayedDate = nil
+        persisted.clearWatchState()
         library.updateProgress(persisted, immediate: true)
     }
 

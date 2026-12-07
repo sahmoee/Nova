@@ -13,7 +13,6 @@ import SwiftUI
 
 struct SMBCheckerView: View {
     let share: SMBShare
-    @EnvironmentObject private var env: AppEnvironment
 
     @State private var steps: [CheckStep] = CheckStep.initial
     @State private var running = false
@@ -36,7 +35,7 @@ struct SMBCheckerView: View {
                         adviceBox(advice)
                     }
 
-                    FocusableButton(title: running ? "Checking…" : "Run Diagnostic",
+                    FocusableButton(title: running ? "Checking…" : (advice == nil ? "Run Diagnostic" : "Retry Diagnostic"),
                                     systemImage: running ? "hourglass" : "stethoscope",
                                     prominent: true) {
                         Task { await runChecks() }
@@ -103,20 +102,26 @@ struct SMBCheckerView: View {
 
     @MainActor
     private func runChecks() async {
+        guard !running else { return }
         running = true
+        defer { running = false }
         advice = nil
         steps = CheckStep.initial
 
         // Step 1: host present and not loopback.
         setState(.host, .running)
-        let host = share.host.trimmingCharacters(in: .whitespaces)
+        let host = share.host.trimmingCharacters(in: .whitespacesAndNewlines)
         if host.isEmpty {
             fail(.host, "No host set.", "Add the computer's network name (e.g. mycomputer.local) or its LAN IP.")
-            running = false; return
+            return
         }
-        if host == "127.0.0.1" || host.lowercased() == "localhost" {
+        guard SMBHostResolver.endpointURL(for: host) != nil else {
+            fail(.host, "That isn’t a valid server address.", "Use a host name or IP, without a share path.")
+            return
+        }
+        if ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host.lowercased()) {
             fail(.host, "Host points to this device.", "Use the computer's network name or LAN IP, not localhost.")
-            running = false; return
+            return
         }
         setState(.host, .passed, note: host)
 
@@ -124,12 +129,21 @@ struct SMBCheckerView: View {
         // listShares exercises reachability, connect, and credentials in one call;
         // listDirectory exercises share-found and folder-readable.
         setState(.connect, .running)
+        // Keep the diagnostic session separate from the playback/browser provider.
+        // Listing shares does not itself establish a directory session.
+        let diagnostic = SMBService()
         do {
-            let shares = try await env.smb.listShares(
-                host: share.host,
-                username: share.username,
-                keychainAccount: share.keychainAccount
-            )
+            let shares: [String]
+            do {
+                shares = try await diagnostic.listShares(host: host, username: share.username,
+                                                          keychainAccount: share.keychainAccount)
+            } catch SMBError.nameResolutionFailed where SMBHostResolver.isTailscaleName(host) {
+                // A freshly reconnected Tailscale tunnel can need a moment to apply
+                // MagicDNS, so retry only this same address, never a guessed IP.
+                try await Task.sleep(for: .milliseconds(400))
+                shares = try await diagnostic.listShares(host: host, username: share.username,
+                                                          keychainAccount: share.keychainAccount)
+            }
             setState(.connect, .passed)
             setState(.credentials, .passed, note: "Signed in as \(share.username)")
 
@@ -140,37 +154,45 @@ struct SMBCheckerView: View {
             } else {
                 let list = shares.prefix(5).joined(separator: ", ")
                 fail(.shareFound, "Share not in the list.", "Available shares: \(list). Check the exact share name (case-sensitive on some servers).")
-                running = false; return
+                return
             }
 
             // Folder readable?
             setState(.folder, .running)
             let path = share.path ?? ""
-            _ = try await env.smb.listDirectory(path)
+            try await diagnostic.connect(to: share)
+            _ = try await diagnostic.listDirectory(path)
             setState(.folder, .passed, note: path.isEmpty ? "Share root" : path)
 
-            // Streaming ready (provider is up; we reached a readable directory).
+            // The folder is browsable; file playback is a separate check.
             setState(.streaming, .passed)
         } catch let error as SMBError {
             mapError(error)
-            running = false
             return
         } catch {
             fail(currentRunningStep ?? .connect, error.localizedDescription, nil)
-            running = false
             return
         }
 
-        running = false
     }
 
     /// Maps an SMBError to the appropriate failing step plus targeted advice.
     @MainActor
     private func mapError(_ error: SMBError) {
         switch error {
+        case .nameResolutionFailed:
+            if SMBHostResolver.isTailscaleName(share.host) {
+                fail(.connect, "This device couldn’t look up the Tailscale name.",
+                     "Open Tailscale here and check that it is connected to the same network as your computer. Retry the diagnostic. If names still fail, add a separate share using the IP shown for that exact computer in Tailscale. Keep your existing share.")
+            } else {
+                fail(.connect, error.errorDescription,
+                     "Check the server name and the network connection. If needed, use the verified IP shown on the server.")
+            }
         case .hostUnreachable, .loopbackHost:
-            fail(.connect, error.errorDescription, "Make sure the computer is on, awake, and on the same network, and that file sharing is enabled.")
+            fail(.connect, error.errorDescription,
+                 "Make sure the computer is awake, reachable over your network, and sharing files.")
         case .authenticationFailed:
+            setState(.connect, .passed)
             fail(.credentials, "Sign-in rejected (often STATUS_LOGON_FAILURE).",
                  "On a Mac: System Settings ▸ General ▸ Sharing ▸ File Sharing must be ON, your account listed under Users, and SMB enabled for it (click the (i), check the box, re-enter the password). Use your short user name and that account's login password.")
         case .passwordMissing:
@@ -250,7 +272,7 @@ struct CheckStep: Identifiable {
             CheckStep(kind: .credentials, title: "Credentials accepted"),
             CheckStep(kind: .shareFound,  title: "Share found"),
             CheckStep(kind: .folder,      title: "Folder readable"),
-            CheckStep(kind: .streaming,   title: "Streaming server ready")
+            CheckStep(kind: .streaming,   title: "Share ready to browse")
         ]
     }
 }

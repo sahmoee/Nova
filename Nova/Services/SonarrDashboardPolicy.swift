@@ -123,6 +123,14 @@ enum SonarrDashboardPolicy {
         }
     }
 
+    /// Aired, monitored episodes with no file, grouped by season (specials, season 0, excluded).
+    static func missingBySeason(_ episodes: [SonarrEpisode], now: Date = Date()) -> [(season: Int, episodes: [SonarrEpisode])] {
+        let missing = episodes.filter { $0.seasonNumber > 0 && $0.monitored && !$0.hasFile && ($0.airDateUtc.map { $0 <= now } ?? false) }
+        return Dictionary(grouping: missing, by: \.seasonNumber)
+            .map { (season: $0.key, episodes: $0.value.sorted { $0.episodeNumber < $1.episodeNumber }) }
+            .sorted { $0.season < $1.season }
+    }
+
     static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         // Formatters are built once per decoder, not once per date value: a calendar

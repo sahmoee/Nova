@@ -216,24 +216,13 @@ actor ImageLoader {
         Task(priority: .utility) { await self.schedulePrefetch(urls, maxPixel: maxPixel) }
     }
 
-    /// Cache all known library artwork, not just the visible grid's upcoming
-    /// rows. Use the same thumbnail sizes and disk files read by the cards.
-    nonisolated func warmLibraryArtwork(_ items: [(URL, Int)]) {
-        Task(priority: .utility) {
-            var seen = Set<String>()
-            let unique = items.filter { seen.insert(ArtworkCachePolicy.key(url: $0.0, pixels: $0.1)).inserted }
-            for start in stride(from: 0, to: unique.count, by: 4) {
-                guard !Task.isCancelled else { return }
-                await withTaskGroup(of: Void.self) { group in
-                    for (url, pixels) in unique[start..<min(start + 4, unique.count)] {
-                        group.addTask { _ = await self.image(for: url, maxPixel: CGFloat(pixels), priority: .utility) }
-                    }
-                }
-            }
-        }
-    }
-
     private func schedulePrefetch(_ urls: [URL], maxPixel: CGFloat) {
+        // Keep normal on-demand artwork loading, but skip speculative work to save power.
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            prefetchTask?.cancel()
+            prefetchTask = nil
+            return
+        }
         // Build a bounded eager array. A stateful LazyFilterSequence combined with
         // prefix could be evaluated re-entrantly by concurrent callers and crash in
         // Swift's range implementation. Eager de-duplication is deterministic and
@@ -254,7 +243,10 @@ actor ImageLoader {
                     }
                 }
                 while await group.next() != nil {
-                    guard !Task.isCancelled else { group.cancelAll(); return }
+                    guard !Task.isCancelled, !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+                        group.cancelAll()
+                        return
+                    }
                     if let url = iterator.next() {
                         group.addTask { _ = await self.image(for: url, maxPixel: maxPixel, priority: .utility) }
                     }

@@ -338,13 +338,8 @@ struct HomeView: View {
     }
 
     private func heroHeight(in pageHeight: CGFloat) -> CGFloat {
-        #if os(tvOS)
-        pageHeight * (heroCollapsed ? OmniStyle.heroCollapsedFraction : OmniStyle.heroHeightFraction)
-        #elseif os(macOS)
-        max(285, pageHeight * 0.68)
-        #else
-        Theme.isPad ? max(460, pageHeight * 0.62) : max(420, pageHeight * 0.6)
-        #endif
+        OmniStyle.homeHeroHeight(in: pageHeight, platform: PlatformCapabilities.platform,
+                                 collapsed: heroCollapsed)
     }
 
     /// The Top Row feeds the hero; history covers installs with no catalogs yet.

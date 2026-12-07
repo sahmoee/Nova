@@ -104,14 +104,32 @@ private actor AddonReliabilityTracker {
     }
 }
 
+private final class ProtectedAddonRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        // A redirect may forward a token-bearing path or query to another host.
+        // A user should install the provider's final configured endpoint instead.
+        completionHandler(nil)
+    }
+}
+
 actor StremioAddonClient {
 
     private let session: URLSession
+    private let protectedSession: URLSession
     private let decoder = JSONDecoder()
     private let reliability = AddonReliabilityTracker()
 
     init(session: URLSession = AppNetworking.shared) {
         self.session = session
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.protocolClasses = session.configuration.protocolClasses
+        config.timeoutIntervalForResource = 45
+        protectedSession = URLSession(configuration: config, delegate: ProtectedAddonRedirectDelegate(), delegateQueue: nil)
     }
 
     // MARK: - Manifest
@@ -120,13 +138,15 @@ actor StremioAddonClient {
     /// Manifest fetch with exponential-backoff retry, for background contexts
     /// (update checks, health probes) where transient failures shouldn't count
     /// against the addon. Install flows keep the fast-fail fetchManifest below.
-    func fetchManifestRetrying(at manifestURL: URL) async throws -> InstalledAddon {
+    func fetchManifestRetrying(at manifestURL: URL, installedAddon: InstalledAddon? = nil) async throws -> InstalledAddon {
         try await withRetry(maxAttempts: 3, initialDelay: 1.0) {
-            try await self.fetchManifest(at: manifestURL)
+            try await self.fetchManifest(at: manifestURL, installedAddon: installedAddon)
         }
     }
 
-    func fetchManifest(at manifestURL: URL) async throws -> InstalledAddon {
+    func fetchManifest(at manifestURL: URL, installedAddon: InstalledAddon? = nil) async throws -> InstalledAddon {
+        let protected = installedAddon?.requiresConfiguredURL
+            ?? InstalledAddon(manifestURL: manifestURL, name: "").manifestURLContainsSensitiveConfiguration
         // Short timeout, no retry, so a bad/unreachable URL fails quickly instead of
         // leaving the install button spinning for the full retry window.
         let req: URLRequest = {
@@ -138,13 +158,16 @@ actor StremioAddonClient {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await requestData(req, protected: protected, installedAddon: installedAddon)
+        } catch let error as AddonCredentialError {
+            throw error
         } catch {
-            throw AddonError.network(error)
+            throw protected ? AddonError.manifestFetchFailed : AddonError.network(error)
         }
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw AddonError.manifestFetchFailed
         }
+        if protected, let installedAddon { await AddonCredentialAudit.shared.recordConfirmedUse(of: installedAddon) }
         let manifest: AddonManifest
         do {
             manifest = try decoder.decode(AddonManifest.self, from: data)
@@ -170,7 +193,7 @@ actor StremioAddonClient {
     /// catches add-ons that are configured but whose backing service is broken.
     func probe(addon: InstalledAddon) async throws -> AddonProbe {
         let manifestStart = Date()
-        _ = try await fetchManifest(at: addon.manifestURL)
+        _ = try await fetchManifest(at: addon.manifestURL, installedAddon: addon)
         let manifestMS = Int(Date().timeIntervalSince(manifestStart) * 1_000)
         let resourceStart = Date()
         if let catalog = addon.catalogs.first, addon.supports(resource: "catalog") {
@@ -229,14 +252,16 @@ actor StremioAddonClient {
             url.appendPathComponent(catalogID)
             // Append the pre-encoded segment verbatim: appendPathComponent would
             // escape the "%" again ("Tom%20Jerry" became "Tom%2520Jerry").
-            guard let extended = URL(string: url.absoluteString + "/" + extras.joined(separator: "&") + ".json") else { return [] }
+            guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return [] }
+            components.percentEncodedPath += "/" + extras.joined(separator: "&") + ".json"
+            guard let extended = components.url else { return [] }
             url = extended
         }
 
         guard await reliability.shouldAllow(addon.id) else { return [] }
         let start = Date()
         do {
-            let response: AddonCatalogResponse = try await getJSON(url, wrap: AddonError.manifestFetchFailed)
+            let response: AddonCatalogResponse = try await getJSON(url, addon: addon, wrap: AddonError.manifestFetchFailed)
             await reliability.recordSuccess(addon.id, latencyMS: Int(Date().timeIntervalSince(start) * 1_000))
             let metas = response.metas ?? []
             return metas.compactMap { $0.toCatalogItem(defaultType: type) }
@@ -269,7 +294,7 @@ actor StremioAddonClient {
         guard await reliability.shouldAllow(addon.id) else { return [] }
         let start = Date()
         do {
-            let response: AddonStreamResponse = try await getJSON(url, wrap: AddonError.manifestFetchFailed)
+            let response: AddonStreamResponse = try await getJSON(url, addon: addon, wrap: AddonError.manifestFetchFailed)
             await reliability.recordSuccess(addon.id, latencyMS: Int(Date().timeIntervalSince(start) * 1_000))
             let raw = response.streams ?? []
             // Entries without a link or a valid torrent hash (YouTube ids, external
@@ -299,7 +324,7 @@ actor StremioAddonClient {
         guard await reliability.shouldAllow(addon.id) else { return [] }
         let start = Date()
         do {
-            let response: AddonSubtitleResponse = try await getJSON(url, wrap: AddonError.manifestFetchFailed)
+            let response: AddonSubtitleResponse = try await getJSON(url, addon: addon, wrap: AddonError.manifestFetchFailed)
             await reliability.recordSuccess(addon.id, latencyMS: Int(Date().timeIntervalSince(start) * 1_000))
             let raw = response.subtitles ?? []
             return raw.compactMap { sub in
@@ -477,7 +502,17 @@ actor StremioAddonClient {
 
     // MARK: - Networking
 
-    private func getJSON<T: Decodable>(_ url: URL, wrap fetchError: AddonError,
+    private func requestData(_ request: URLRequest, protected: Bool,
+                             installedAddon: InstalledAddon?) async throws -> (Data, URLResponse) {
+        if !protected { return try await session.data(for: request) }
+        guard request.url?.scheme?.lowercased() == "https" else { throw AddonCredentialError.requiresSetup }
+        if let installedAddon, !(await AddonCredentialAudit.shared.permitsTransport(for: installedAddon)) {
+            throw AddonCredentialError.requiresSetup
+        }
+        return try await protectedSession.data(for: request)
+    }
+
+    private func getJSON<T: Decodable>(_ url: URL, addon: InstalledAddon, wrap fetchError: AddonError,
                                        attempts: Int = 2) async throws -> T {
         // Build the request immutably so it can be safely captured by the retry
         // closure (a mutable var capture is an error in the Swift 6 language mode).
@@ -492,14 +527,17 @@ actor StremioAddonClient {
         let response: URLResponse
         do {
             (data, response) = try await withRetry(maxAttempts: attempts) {
-                try await self.session.data(for: req)
+                try await self.requestData(req, protected: addon.requiresConfiguredURL, installedAddon: addon)
             }
+        } catch let error as AddonCredentialError {
+            throw error
         } catch {
-            throw AddonError.network(error)
+            throw addon.requiresConfiguredURL ? fetchError : AddonError.network(error)
         }
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw fetchError
         }
+        if addon.requiresConfiguredURL { await AddonCredentialAudit.shared.recordConfirmedUse(of: addon) }
         do {
             return try decoder.decode(T.self, from: data)
         } catch {

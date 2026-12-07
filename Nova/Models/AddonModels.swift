@@ -9,6 +9,9 @@
 //
 
 import Foundation
+import CommonCrypto
+import CryptoKit
+import Security
 #if canImport(FoundationXML)
 import FoundationXML
 #endif
@@ -17,7 +20,7 @@ import FoundationXML
 
 /// A user-installed addon. The transport URL points at the addon's manifest.json;
 /// resource requests are built relative to its base.
-struct InstalledAddon: Identifiable, Codable, Hashable {
+struct InstalledAddon: Identifiable, Codable, Hashable, Sendable {
     var id: UUID
     var manifestURL: URL
     var name: String
@@ -32,6 +35,7 @@ struct InstalledAddon: Identifiable, Codable, Hashable {
     var category: String?
     /// Optional user tags for filtering.
     var tags: [String]
+    var protectedTransport: Bool?
 
     init(
         id: UUID = UUID(),
@@ -45,7 +49,8 @@ struct InstalledAddon: Identifiable, Codable, Hashable {
         isEnabled: Bool = true,
         addedDate: Date = Date(),
         category: String? = nil,
-        tags: [String] = []
+        tags: [String] = [],
+        protectedTransport: Bool? = nil
     ) {
         self.id = id
         self.manifestURL = manifestURL
@@ -59,6 +64,7 @@ struct InstalledAddon: Identifiable, Codable, Hashable {
         self.addedDate = addedDate
         self.category = category
         self.tags = tags
+        self.protectedTransport = protectedTransport
     }
 
     /// Tolerant decoder: older persisted addons predate `category` and `tags`, so
@@ -77,15 +83,17 @@ struct InstalledAddon: Identifiable, Codable, Hashable {
         addedDate = try c.decodeIfPresent(Date.self, forKey: .addedDate) ?? Date()
         category = try c.decodeIfPresent(String.self, forKey: .category)
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        protectedTransport = try c.decodeIfPresent(Bool.self, forKey: .protectedTransport)
     }
 
     /// The base URL (manifest URL with the trailing manifest.json removed).
     var baseURL: URL {
-        var s = manifestURL.absoluteString
-        if let range = s.range(of: "/manifest.json", options: .backwards) {
-            s.removeSubrange(range)
+        guard var components = URLComponents(url: manifestURL, resolvingAgainstBaseURL: false),
+              components.percentEncodedPath.lowercased().hasSuffix("/manifest.json") else {
+            return manifestURL
         }
-        return URL(string: s) ?? manifestURL
+        components.percentEncodedPath = String(components.percentEncodedPath.dropLast("/manifest.json".count))
+        return components.url ?? manifestURL
     }
 
     func supports(resource: String) -> Bool {
@@ -94,41 +102,52 @@ struct InstalledAddon: Identifiable, Codable, Hashable {
 
     /// Some addons require a secret/config token embedded in the URL path.
     /// The complete URL is stored in Keychain; this model only persists a redacted URL.
-    var requiresConfiguredURL: Bool {
+    var requiresConfiguredURL: Bool { requiresProtectedTransport || manifestURLContainsSensitiveConfiguration }
+
+    var requiresProtectedTransport: Bool {
         let host = manifestURL.host?.lowercased() ?? ""
-        return host.contains("aiostreams") || host.contains("comet")
+        return protectedTransport == true || host.contains("aiostreams") || host.contains("comet")
     }
 
-    /// Keychain account used for the complete transport URL, stable across iCloud
-    /// metadata sync because the add-on UUID is synced with the redacted record.
+    /// Stable across devices because the redacted record keeps the same UUID.
     var secureManifestAccount: String { "addon.manifest.\(id.uuidString)" }
 
-    /// True when the URL contains credentials, sensitive query parameters, or a
-    /// configured path that must not be copied into ordinary persistence.
     var manifestURLContainsSensitiveConfiguration: Bool {
-        guard let components = URLComponents(url: manifestURL, resolvingAgainstBaseURL: false) else {
-            return requiresConfiguredURL
-        }
-        if components.user != nil || components.password != nil { return true }
-        let sensitiveNames = ["token", "key", "apikey", "api_key", "access_token", "auth", "secret"]
-        if components.queryItems?.contains(where: { sensitiveNames.contains($0.name.lowercased()) }) == true {
-            return true
-        }
-        return requiresConfiguredURL && components.path != "/manifest.json"
+        guard let components = URLComponents(url: manifestURL, resolvingAgainstBaseURL: false) else { return false }
+        return components.user != nil || components.password != nil || components.query != nil
+            || components.fragment != nil || components.percentEncodedPath != "/manifest.json"
     }
 
-    /// A safe endpoint suitable for JSON, iCloud, logs, exports, and display. It
-    /// intentionally cannot recreate a configured add-on without Keychain access.
     var redactedManifestURL: URL {
-        guard var components = URLComponents(url: manifestURL, resolvingAgainstBaseURL: false) else {
-            return manifestURL
-        }
+        guard manifestURLContainsSensitiveConfiguration,
+              var components = URLComponents(url: manifestURL, resolvingAgainstBaseURL: false) else { return manifestURL }
         components.user = nil
         components.password = nil
-        let sensitiveNames = ["token", "key", "apikey", "api_key", "access_token", "auth", "secret"]
-        components.queryItems = components.queryItems?.filter { !sensitiveNames.contains($0.name.lowercased()) }
-        if requiresConfiguredURL { components.path = "/manifest.json" }
+        components.query = nil
+        components.fragment = nil
+        components.path = "/manifest.json"
         return components.url ?? manifestURL
+    }
+
+    var storageRecord: Self {
+        guard manifestURLContainsSensitiveConfiguration else { return self }
+        var copy = self
+        copy.protectedTransport = true
+        copy.manifestURL = redactedManifestURL
+        return copy
+    }
+}
+
+enum AddonInventoryRestorePolicy {
+    static func acceptsCloud(addons: [InstalledAddon], explicitlyEmpty: Bool, revision: Double,
+                             localRevision: Double, forcingPull: Bool) -> Bool {
+        (!addons.isEmpty || explicitlyEmpty)
+            && (forcingPull || localRevision == 0 || revision >= localRevision)
+    }
+
+    static func sanitizedData(_ data: Data?) -> Data? {
+        guard let data, let addons = try? JSONDecoder().decode([InstalledAddon].self, from: data) else { return nil }
+        return try? JSONEncoder().encode(addons.map(\.storageRecord))
     }
 }
 
@@ -179,7 +198,7 @@ struct ManifestCatalog: Codable, Hashable {
 
 /// A browsable catalog exposed by an addon (e.g. "Live TV", "Trending"). Stored on
 /// the InstalledAddon so the app can offer it as a home shelf or a channel list.
-struct AddonCatalogRef: Codable, Hashable, Identifiable {
+struct AddonCatalogRef: Codable, Hashable, Identifiable, Sendable {
     var type: String       // "tv", "movie", "series", "channel"
     var catalogID: String  // the addon's catalog id
     var name: String       // display name
@@ -620,5 +639,106 @@ enum AddonPreset: String, CaseIterable, Identifiable {
         case .iptvOrg:     return "dot.radiowaves.left.and.right"
         case .usaTV:       return "tv"
         }
+    }
+}
+
+
+// MARK: - Explicit family Files backup (never used by ordinary exports or sync)
+
+enum ProtectedAddonBackup {
+    static let maximumFileBytes = 4 * 1024 * 1024
+    private static let maximumPayloadBytes = 2 * 1024 * 1024
+    private static let maximumEntries = 500
+    private static let rounds: UInt32 = 600_000
+    private static let format = "nova.protected-addons"
+
+    struct Entry: Codable, Sendable {
+        let addon: InstalledAddon
+        let endpoint: URL?
+    }
+
+    enum Failure: LocalizedError {
+        case passphrase, malformed, unlock, cryptography
+        var errorDescription: String? {
+            switch self {
+            case .passphrase: return "Use a unique passphrase of at least 20 characters."
+            case .malformed: return "This is not a supported Nova protected backup, or it exceeds the backup limits."
+            case .unlock: return "Couldn't unlock this backup. Check the passphrase and that the file is intact."
+            case .cryptography: return "Couldn't encrypt the backup. Nothing was exported."
+            }
+        }
+    }
+
+    private struct Envelope: Codable {
+        let format: String
+        let version: Int
+        let salt: Data
+        let ciphertext: Data
+    }
+
+    static func acceptsPassphrase(_ value: String) -> Bool {
+        value.utf8.count <= 1024 && value.count >= 20 &&
+            !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func seal(_ entries: [Entry], passphrase: String) throws -> Data {
+        guard !entries.isEmpty, entries.count <= maximumEntries else { throw Failure.malformed }
+        let plaintext = try JSONEncoder().encode(entries)
+        guard plaintext.count <= maximumPayloadBytes else { throw Failure.malformed }
+
+        var salt = Data(count: 32)
+        let rngStatus = salt.withUnsafeMutableBytes { bytes -> OSStatus in
+            guard let base = bytes.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, bytes.count, base)
+        }
+        guard rngStatus == errSecSuccess else { throw Failure.cryptography }
+        let key = try derive(passphrase, salt: salt)
+        let box = try AES.GCM.seal(plaintext, using: key, authenticating: additionalData(salt: salt))
+        guard let ciphertext = box.combined else { throw Failure.cryptography }
+        return try JSONEncoder().encode(Envelope(format: format, version: 1, salt: salt, ciphertext: ciphertext))
+    }
+
+    static func open(_ data: Data, passphrase: String) throws -> [Entry] {
+        guard data.count <= maximumFileBytes,
+              let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
+              envelope.format == format, envelope.version == 1, envelope.salt.count == 32,
+              (28...(maximumPayloadBytes + 28)).contains(envelope.ciphertext.count) else {
+            throw Failure.malformed
+        }
+        let key = try derive(passphrase, salt: envelope.salt)
+        guard let box = try? AES.GCM.SealedBox(combined: envelope.ciphertext),
+              let plaintext = try? AES.GCM.open(box, using: key, authenticating: additionalData(salt: envelope.salt)) else {
+            throw Failure.unlock
+        }
+        guard let entries = try? JSONDecoder().decode([Entry].self, from: plaintext),
+              !entries.isEmpty, entries.count <= maximumEntries else { throw Failure.malformed }
+        return entries
+    }
+
+    private static func additionalData(salt: Data) -> Data {
+        Data("nova.protected-addons/v1/PBKDF2-SHA256-600000/AES-256-GCM".utf8) + salt
+    }
+
+    private static func derive(_ passphrase: String, salt: Data) throws -> SymmetricKey {
+        guard acceptsPassphrase(passphrase) else { throw Failure.passphrase }
+        // Derive only with the compiled work factor for this envelope version.
+        // The file cannot choose a work factor or force an unbounded allocation.
+        var password = Data(passphrase.utf8)
+        defer { password.resetBytes(in: 0..<password.count) }
+        var keyBytes = Data(count: 32)
+        defer { keyBytes.resetBytes(in: 0..<keyBytes.count) }
+        let status = keyBytes.withUnsafeMutableBytes { key in
+            salt.withUnsafeBytes { salt in
+                password.withUnsafeBytes { password in
+                    CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2),
+                                         password.bindMemory(to: Int8.self).baseAddress, password.count,
+                                         salt.bindMemory(to: UInt8.self).baseAddress, salt.count,
+                                         CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), rounds,
+                                         key.bindMemory(to: UInt8.self).baseAddress, key.count)
+                }
+            }
+        }
+        guard status == kCCSuccess else { throw Failure.cryptography }
+        return SymmetricKey(data: keyBytes)
     }
 }

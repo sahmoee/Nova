@@ -132,12 +132,10 @@ private struct QueueRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            AsyncImage(url: item.posterURL) { phase in
-                if let img = phase.image {
-                    img.resizable().scaledToFill()
-                } else {
-                    Color.secondary.opacity(0.2)
-                }
+            CachedAsyncImage(url: item.posterURL, maxPixel: 160) { img in
+                img.resizable().scaledToFill()
+            } placeholder: {
+                Color.secondary.opacity(0.2)
             }
             .frame(width: 40, height: 56)
             .clipShape(RoundedRectangle(cornerRadius: 5))

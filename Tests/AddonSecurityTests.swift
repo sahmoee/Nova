@@ -20,6 +20,34 @@ final class AddonSecurityTests: XCTestCase {
 
         XCTAssertNil(redacted.user)
         XCTAssertNil(redacted.password)
-        XCTAssertEqual(redacted.queryItems, [URLQueryItem(name: "region", value: "us")])
+        XCTAssertNil(redacted.queryItems)
+    }
+
+    func testBackupRedactsUnknownConfigurationAndPreservesIdentityOrderAndEnablement() throws {
+        let configured = InstalledAddon(manifestURL: try XCTUnwrap(URL(string:
+            "https://provider.example/private-profile/manifest.json?profile=credential#another-secret")),
+            name: "Configured", isEnabled: false)
+        let publicAddon = InstalledAddon(manifestURL: try XCTUnwrap(URL(string:
+            "https://public.example/manifest.json")), name: "Public")
+        let safe = try XCTUnwrap(AddonInventoryRestorePolicy.sanitizedData(
+            JSONEncoder().encode([configured, publicAddon])))
+        let restored = try JSONDecoder().decode([InstalledAddon].self, from: safe)
+        XCTAssertEqual(restored.map(\.id), [configured.id, publicAddon.id])
+        XCTAssertEqual(restored.map(\.isEnabled), [false, true])
+        XCTAssertEqual(restored[0].manifestURL.absoluteString, "https://provider.example/manifest.json")
+        XCTAssertTrue(restored[0].requiresProtectedTransport)
+        XCTAssertEqual(restored[1], publicAddon)
+    }
+
+    func testLateCloudRestoreHonorsDeletionAndRejectsAmbiguousEmpty() {
+        let addon = InstalledAddon(manifestURL: URL(string: "https://public.example/manifest.json")!, name: "Public")
+        XCTAssertTrue(AddonInventoryRestorePolicy.acceptsCloud(addons: [addon],
+            explicitlyEmpty: false, revision: 20, localRevision: 0, forcingPull: false))
+        XCTAssertFalse(AddonInventoryRestorePolicy.acceptsCloud(addons: [addon],
+            explicitlyEmpty: false, revision: 20, localRevision: 30, forcingPull: false))
+        XCTAssertFalse(AddonInventoryRestorePolicy.acceptsCloud(addons: [],
+            explicitlyEmpty: false, revision: 40, localRevision: 30, forcingPull: false))
+        XCTAssertTrue(AddonInventoryRestorePolicy.acceptsCloud(addons: [],
+            explicitlyEmpty: true, revision: 40, localRevision: 30, forcingPull: false))
     }
 }

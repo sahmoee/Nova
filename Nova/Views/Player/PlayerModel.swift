@@ -13,6 +13,7 @@
 
 import SwiftUI
 import AVKit
+import Vision
 import Combine
 
 @MainActor
@@ -39,6 +40,16 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     @Published private(set) var activeSubtitleText: String?
     /// True while a dropped connection is being re-opened at the last position.
     @Published private(set) var isReconnecting = false
+    @Published private(set) var sourceIsVerified = false
+    @Published private(set) var providerNotice: PlaybackProviderNotice?
+    private var inspectingSource = false
+    private var noticeCheckCount = 0
+    private var noticeLastSample = -10.0
+    private var noticeCheckTask: Task<Void, Never>?
+    private var noticeDeadlineTask: Task<Void, Never>?
+    private var resumeAfterInspection: TimeInterval?
+    private var confirmedCurrentSource = false
+    private var endedDuringInspection = false
 
     let player = AVPlayer()
     private(set) var item: MediaItem
@@ -114,6 +125,12 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
         stallTask?.cancel(); stallTask = nil
         seekInFlight = false; pendingSeek = nil
         state = .loading
+        inspectingSource = false
+        providerNotice = nil
+        noticeCheckCount = 0
+        noticeLastSample = -10
+        resumeAfterInspection = nil
+        endedDuringInspection = false
         didFinish = false
         hasScrobbledStart = false
         currentTime = 0
@@ -148,6 +165,7 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
         statusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] pItem, _ in
             guard let self else { return }
             Task { @MainActor in
+                guard !self.isStopped, self.player.currentItem === pItem else { return }
                 switch pItem.status {
                 case .readyToPlay: self.handleReady()
                 case .failed:
@@ -173,20 +191,31 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     private func handleReady() {
         state = .ready
         isReconnecting = false
-        // This engine successfully opened the file — remember it for next time.
-        PlayerMemory.remember(.avPlayer, for: item)
-
         let dur = player.currentItem?.duration.seconds ?? 0
         duration = dur.isFinite ? dur : (item.duration ?? 0)
 
         let isLive = (item.sourceType == .liveTV)
+        inspectingSource = !confirmedCurrentSource && PlaybackProviderNotice.shouldInspect(
+            duration: dur, url: item.playbackURL, isAddon: item.sourceType == .addon
+        )
+        if inspectingSource {
+            noticeDeadlineTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                self?.finishNoticeInspection()
+            }
+        } else {
+            acceptPlaybackSource()
+        }
 
         // Resume (never for live channels — there's no fixed timeline). If the user
         // chose Restart at the prompt, forceRestart skips the resume seek.
         let recovered = recoveryPosition
         recoveryPosition = nil
-        if !isLive, let resume = recovered ?? ((!forceRestart && (settings?.resumePlaybackEnabled ?? true))
-                                                ? progressStore?.resumePosition(for: item) : nil) {
+        let resumeTarget = recovered ?? ((!forceRestart && (settings?.resumePlaybackEnabled ?? true))
+                                        ? progressStore?.resumePosition(for: item) : nil)
+        if inspectingSource { resumeAfterInspection = resumeTarget }
+        if !isLive, !inspectingSource, let resume = resumeTarget,
+           duration <= 0 || resume < duration {
             currentTime = resume
             let target = CMTime(seconds: resume, preferredTimescale: 1_000)
             // Zero tolerance requests the exact saved timestamp instead of allowing
@@ -194,7 +223,7 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
             player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
                 guard finished else { return }
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.isStopped else { return }
                     self.currentTime = resume
                     self.player.play()
                     self.applyPlaybackSpeed()
@@ -209,7 +238,7 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
         installTimeObserver()
         if !isLive {
             startSaveLoop()
-            scrobble(.start)
+            if !inspectingSource { scrobble(.start) }
         }
         let initialProgress = duration > 0 ? currentTime / duration : 0
         NowPlayingStore.shared.begin(item, initialProgress: initialProgress)
@@ -247,7 +276,11 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
                 // Keep only the latest decoded frame in memory. Rendering can
                 // already be paused at a checkpoint, so stop may have no fresh
                 // frame of its own to copy. No encoding or disk work happens here.
-                if self.player.rate != 0 { self.sampleResumeStill(at: t) }
+                if self.player.rate != 0 {
+                    self.sampleResumeStill(at: t)
+                    self.inspectCurrentFrame(at: t)
+                }
+                guard !self.inspectingSource else { return }
                 self.updateActiveSkip(at: t)
                 self.updateExternalSubtitle(at: t)
                 let frac = self.duration > 0 ? t / self.duration : 0
@@ -386,7 +419,7 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     /// Persists an immediate playback checkpoint. Safe to call from pause, scene
     /// transitions, minimize, stop, and the periodic save loop.
     func checkpointProgress(periodic: Bool = false) {
-        guard !isStopped, state == .ready, item.sourceType != .liveTV else { return }
+        guard !isStopped, !inspectingSource, providerNotice == nil, state == .ready, item.sourceType != .liveTV else { return }
         let liveCurrent = player.currentTime().seconds
         let current = liveCurrent.isFinite ? liveCurrent : currentTime
         let itemDuration = player.currentItem?.duration.seconds
@@ -441,6 +474,82 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
         }
     }
 
+    private func inspectCurrentFrame(at time: TimeInterval) {
+        guard inspectingSource, state == .ready, noticeCheckTask == nil else { return }
+        if time >= 7 || noticeCheckCount >= 3 {
+            finishNoticeInspection()
+            return
+        }
+        guard time >= 0.45, time >= noticeLastSample + 1.5,
+              let current = player.currentItem, let sample = lastResumeFrame,
+              abs(sample.time - time) <= 0.75 else { return }
+        noticeLastSample = time
+        noticeCheckCount += 1
+        let frame = sample.frame
+        noticeCheckTask = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { Self.recognizeProviderNotice(frame) }.value
+            guard let self, !Task.isCancelled, !self.isStopped,
+                  self.inspectingSource, self.player.currentItem === current else { return }
+            self.noticeCheckTask = nil
+            if let result {
+                self.rejectProviderNotice(result)
+            } else if self.noticeCheckCount >= 3 || self.currentTime >= 7 {
+                self.finishNoticeInspection()
+            }
+        }
+    }
+
+    private nonisolated static func recognizeProviderNotice(_ frame: ResumeStillFrame) -> PlaybackProviderNotice? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        request.minimumTextHeight = 0.018
+        let handler = VNImageRequestHandler(cvPixelBuffer: frame.pixels, options: [:])
+        guard (try? handler.perform([request])) != nil else { return nil }
+        return PlaybackProviderNotice.classify(lines: (request.results ?? [])
+            .compactMap { $0.topCandidates(1).first?.string })
+    }
+
+    private func acceptPlaybackSource() {
+        confirmedCurrentSource = true
+        sourceIsVerified = true
+        PlayerMemory.remember(.avPlayer, for: item)
+    }
+
+    private func finishNoticeInspection() {
+        guard inspectingSource, !isStopped, state == .ready else { return }
+        inspectingSource = false
+        noticeDeadlineTask?.cancel(); noticeDeadlineTask = nil
+        noticeCheckTask?.cancel(); noticeCheckTask = nil
+        acceptPlaybackSource()
+        if let resume = resumeAfterInspection, resume > currentTime, resume < duration {
+            let target = CMTime(seconds: resume, preferredTimescale: 1_000)
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            currentTime = resume
+        }
+        resumeAfterInspection = nil
+        scrobble(.start)
+        if endedDuringInspection { handleDidFinish() }
+    }
+
+    private func rejectProviderNotice(_ notice: PlaybackProviderNotice) {
+        providerNotice = notice
+        // Reject before pausing or tearing down: pause/disappear/finish callbacks
+        // cannot persist the provider video as watch progress or a resume still.
+        isStopped = true
+        inspectingSource = false
+        resumeAfterInspection = nil
+        state = .failed(notice.message)
+        saveTask?.cancel(); saveTask = nil
+        stallTask?.cancel(); stallTask = nil
+        recoveryTask?.cancel(); recoveryTask = nil
+        player.pause()
+        PlaybackCoordinator.shared.resign(self)
+        NowPlayingStore.shared.clear()
+        teardownObservers()
+    }
+
     private func captureResumeStill(for saved: MediaItem) {
         guard !seekInFlight, pendingSeek == nil,
               let profile = resumeStillProfile, profile == ViewingProfileStore.shared.activeProfileID,
@@ -480,7 +589,8 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     }
 
     private func scrobble(_ action: ScrobbleAction) {
-        guard let trackers, let contentID = item.contentID else { return }
+        guard !inspectingSource, providerNotice == nil,
+              let trackers, let contentID = item.contentID else { return }
         if action == .start { hasScrobbledStart = true }
         let pct = progressPercent
         let ep = item.episode
@@ -495,6 +605,12 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     // MARK: - Completion
 
     private func handleDidFinish() {
+        guard !isStopped, providerNotice == nil else { return }
+        if inspectingSource {
+            endedDuringInspection = true
+            if noticeCheckTask == nil { finishNoticeInspection() }
+            return
+        }
         // Guard against spurious end events on very short or failed items: only treat
         // as a real finish if the item had a sensible duration and we actually played
         // most of it. This prevents auto-play-next from hijacking when an item reports
@@ -823,6 +939,8 @@ final class PlayerModel: ObservableObject, StoppablePlayer {
     }
 
     private func teardownObservers() {
+        noticeCheckTask?.cancel(); noticeCheckTask = nil
+        noticeDeadlineTask?.cancel(); noticeDeadlineTask = nil
         resumeStillSetup?.cancel(); resumeStillSetup = nil
         if let resumeStillOutput { player.currentItem?.remove(resumeStillOutput) }
         resumeStillOutput = nil

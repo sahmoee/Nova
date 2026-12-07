@@ -21,6 +21,8 @@ struct PlayerView: View {
     /// timed out, or unresolvable). The picker uses this to mark the stream and
     /// automatically fail over to the next best one.
     var onStreamExpired: (() -> Void)?
+    var onSourceRejected: ((String) -> Void)?
+    var onSourceVerified: (() -> Void)?
     /// When true (used by the minimized Now Playing bar), skip the Resume/Restart
     /// prompt and continue the same stream at the saved position with no interruption.
     var autoResume: Bool = false
@@ -55,11 +57,14 @@ struct PlayerView: View {
     @State private var externalTrackingSessionID = UUID().uuidString
 
     init(item: MediaItem, series: CatalogItem? = nil,
-         onStreamExpired: (() -> Void)? = nil, autoResume: Bool = false) {
+         onStreamExpired: (() -> Void)? = nil, autoResume: Bool = false,
+         onSourceRejected: ((String) -> Void)? = nil, onSourceVerified: (() -> Void)? = nil) {
         self.item = item
         self.series = series
         self.onStreamExpired = onStreamExpired
         self.autoResume = autoResume
+        self.onSourceRejected = onSourceRejected
+        self.onSourceVerified = onSourceVerified
         _model = StateObject(wrappedValue: PlayerModel(item: item))
     }
 
@@ -271,7 +276,7 @@ struct PlayerView: View {
                               }
                               engineOverride = .avPlayer
                               return true
-                          })
+                          }, onSourceRejected: onSourceRejected, onSourceVerified: onSourceVerified)
         } else {
             avPlayerBody
         }
@@ -322,6 +327,7 @@ struct PlayerView: View {
             didOpenExternal = true
             let ok = settings.preferredExternalPlayer.open(item.playbackURL)
             if ok {
+                onSourceVerified?()
                 // The external app doesn't report progress; keep this screen and ask on
                 // return how far they got (Finished / Partial / Close).
                 showExternalReturnPrompt = true
@@ -454,6 +460,20 @@ struct PlayerView: View {
             }
         }
         .onDisappear { model.minimizeAndSave(); prepareTask?.cancel() }
+        .onChange(of: model.sourceIsVerified) { _, verified in
+            if verified { onSourceVerified?() }
+        }
+        .onChange(of: model.state) { _, state in
+            guard case .failed(let message) = state else { return }
+            if let notice = model.providerNotice {
+                onSourceRejected?(notice.message)
+            } else {
+                let reason = PlaybackFailureReason.classify(message)
+                if reason == .expiredURL || reason == .noStream {
+                    onSourceRejected?(reason.message)
+                }
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { model.checkpointProgress() }
         }

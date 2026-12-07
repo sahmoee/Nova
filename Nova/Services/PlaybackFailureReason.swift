@@ -79,3 +79,42 @@ enum PlaybackFailureReason: Equatable {
         return .unknown(raw)
     }
 }
+
+
+/// A status video is playable media, so only explicit on-screen provider copy
+/// can confirm it. Duration gates inspection; it never rejects a clip by itself.
+enum PlaybackProviderNotice: Equatable, Sendable {
+    case notReady, expired
+
+    var message: String {
+        switch self {
+        case .notReady: return "That source is still preparing the video."
+        case .expired: return "That source sent an expired-link notice."
+        }
+    }
+
+    static func shouldInspect(duration: TimeInterval, url: URL, isAddon: Bool) -> Bool {
+        guard isAddon, duration.isFinite, duration > 0, duration <= 120,
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased(), !["localhost", "127.0.0.1", "::1"].contains(host) else { return false }
+        return true
+    }
+
+    static func classify(lines: [String]) -> Self? {
+        let page = lines.joined(separator: " ").lowercased()
+            .split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+        let notReadyHeader = page.contains("not available on your debrid")
+            || page.contains("not available on your debrid service")
+        let preparing = page.contains("downloading in the background")
+            || page.contains("isn t cached yet") || page.contains("is not cached yet")
+            || page.contains("play it again in a few minutes")
+        if notReadyHeader && preparing { return .notReady }
+
+        let expiredHeader = page.contains("link expired") || page.contains("link has expired")
+        let recoveryCopy = page.contains("please select another source")
+            || page.contains("please try another source") || page.contains("select a different source")
+            || page.contains("generate a new link") || page.contains("refresh the link")
+        if expiredHeader && recoveryCopy { return .expired }
+        return nil
+    }
+}

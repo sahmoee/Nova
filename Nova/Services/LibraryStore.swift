@@ -219,6 +219,11 @@ final class LibraryStore: ObservableObject {
             let saved = playback[destination[index].contentKey]
             destination[index].lastPlayedPosition = saved?.lastPlayedPosition ?? 0
             destination[index].lastPlayedDate = saved?.lastPlayedDate
+            destination[index].manualWatchedAt = saved?.manualWatchedAt
+            if destination[index].isLegacyAmbiguousPlayback && saved?.isLegacyAmbiguousPlayback != true {
+                destination[index].duration = nil
+            }
+            destination[index].isLegacyAmbiguousPlayback = saved?.isLegacyAmbiguousPlayback ?? false
             destination[index].playbackRevision = saved?.playbackRevision
             if let duration = saved?.duration { destination[index].duration = duration }
         }
@@ -236,6 +241,11 @@ final class LibraryStore: ObservableObject {
                   saved.playbackFreshness > max(cutoff, target[index].playbackFreshness) else { continue }
             target[index].lastPlayedPosition = saved.lastPlayedPosition
             target[index].lastPlayedDate = saved.lastPlayedDate
+            target[index].manualWatchedAt = saved.manualWatchedAt
+            if target[index].isLegacyAmbiguousPlayback && !saved.isLegacyAmbiguousPlayback {
+                target[index].duration = nil
+            }
+            target[index].isLegacyAmbiguousPlayback = saved.isLegacyAmbiguousPlayback
             target[index].playbackRevision = saved.playbackRevision
             if let duration = saved.duration { target[index].duration = duration }
             changed = true
@@ -247,8 +257,7 @@ final class LibraryStore: ObservableObject {
         let cutoff = CloudSync.shared.deletionDate(.history)
         guard cutoff > 0 else { return }
         for index in rows.indices where rows[index].playbackFreshness <= cutoff {
-            rows[index].lastPlayedPosition = 0
-            rows[index].lastPlayedDate = nil
+            rows[index].clearWatchState()
             rows[index].playbackRevision = nil
         }
     }
@@ -276,6 +285,7 @@ final class LibraryStore: ObservableObject {
             let cleaned = deduped.filter { item in
                 let isSample = item.playbackURL.absoluteString.contains("gtv-videos-bucket")
                 let engaged = item.isFavorite || item.lastPlayedPosition > 0 || item.lastPlayedDate != nil
+                    || item.manualWatchedAt != nil
                 return !(isSample && !engaged)
             }
             items = cleaned
@@ -506,8 +516,7 @@ final class LibraryStore: ObservableObject {
                 let now = Date().timeIntervalSince1970
                 for index in candidate.indices {
                     guard let old = oldByID[candidate[index].id],
-                          old.lastPlayedDate != candidate[index].lastPlayedDate
-                            || old.lastPlayedPosition != candidate[index].lastPlayedPosition else { continue }
+                          candidate[index].hasDifferentWatchState(from: old) else { continue }
                     candidate[index].playbackRevision = max(now, old.playbackFreshness.nextUp)
                 }
             }
@@ -532,10 +541,9 @@ final class LibraryStore: ObservableObject {
         let old = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for item in items where item.sourceType != .liveTV {
             if let prior = old[item.id] {
-                guard item.lastPlayedDate != prior.lastPlayedDate
-                    || item.lastPlayedPosition != prior.lastPlayedPosition else { continue }
+                guard item.hasDifferentWatchState(from: prior) else { continue }
             } else {
-                guard item.lastPlayedDate != nil else { continue }
+                guard item.lastPlayedDate != nil || item.manualWatchedAt != nil else { continue }
             }
             playbackDidPersist(item)
         }
@@ -557,10 +565,10 @@ final class LibraryStore: ObservableObject {
             copy.metadata = MediaMetadata(year: item.metadata.year)
             copy.subtitles = []
             copy.alternateSources = []
-            copy.lastPlayedDate = nil
-            copy.lastPlayedPosition = 0
+            copy.clearWatchState()
             copy.playbackRevision = nil
             copy.duration = nil
+            copy.isLegacyAmbiguousPlayback = false
             copy.legalAccessConfirmed = false
             return copy
         }
@@ -925,8 +933,7 @@ final class LibraryStore: ObservableObject {
         if cloud.consumeDeletion(.history, consumer: ".library") {
             cloudPushTask?.cancel()
             for index in items.indices {
-                items[index].lastPlayedPosition = 0
-                items[index].lastPlayedDate = nil
+                items[index].clearWatchState()
                 items[index].playbackRevision = nil
             }
             homeDismissals = [:]
@@ -968,8 +975,11 @@ final class LibraryStore: ObservableObject {
         guard let data = CloudSync.shared.rawMirrorData(forKey: cloudKey),
               var shared = try? decoder.decode([MediaItem].self, from: data) else { return }
         for index in shared.indices {
-            shared[index].lastPlayedPosition = 0
-            shared[index].lastPlayedDate = nil
+            shared[index].clearWatchState()
+            if shared[index].isLegacyAmbiguousPlayback {
+                shared[index].duration = nil
+                shared[index].isLegacyAmbiguousPlayback = false
+            }
             shared[index].playbackRevision = nil
         }
         if let redacted = try? encoder.encode(shared) {
@@ -980,8 +990,7 @@ final class LibraryStore: ObservableObject {
     /// Resets only watch progress across the whole library.
     func clearWatchHistory() {
         for idx in items.indices {
-            items[idx].lastPlayedPosition = 0
-            items[idx].lastPlayedDate = nil
+            items[idx].clearWatchState()
         }
         persist()
     }
@@ -989,31 +998,22 @@ final class LibraryStore: ObservableObject {
     /// Removes a single item from Continue Watching by resetting its progress.
     func clearProgress(for id: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].lastPlayedPosition = 0
-        items[idx].lastPlayedDate = nil
+        items[idx].clearWatchState()
         persist()
     }
 
     /// Clears everything from Continue Watching at once.
     func clearContinueWatching() {
         for idx in items.indices where items[idx].hasResumePoint {
-            items[idx].lastPlayedPosition = 0
-            items[idx].lastPlayedDate = nil
+            items[idx].clearWatchState()
         }
         persist()
     }
 
-    /// Marks an item as fully watched (sets progress to complete) and stamps the date.
+    /// Marks an item watched without fabricating a playback position or date.
     func markWatched(_ item: MediaItem) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
-        if let d = items[idx].duration, d > 0 {
-            items[idx].lastPlayedPosition = d
-        } else {
-            // No known duration: use a sentinel so isWatched (>=90%) is satisfied.
-            items[idx].duration = 100
-            items[idx].lastPlayedPosition = 100
-        }
-        items[idx].lastPlayedDate = Date()
+        items[idx].manualWatchedAt = Date()
         // Queue means "plan to watch" — once watched, it leaves the queue.
         if queueIDs.contains(items[idx].id) {
             queueIDs.removeAll { $0 == items[idx].id }
@@ -1025,8 +1025,7 @@ final class LibraryStore: ObservableObject {
     /// Marks an item as unwatched (clears progress and last-played date).
     func markUnwatched(_ item: MediaItem) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[idx].lastPlayedPosition = 0
-        items[idx].lastPlayedDate = nil
+        items[idx].clearWatchState()
         persist()
     }
 
@@ -1037,16 +1036,9 @@ final class LibraryStore: ObservableObject {
         let now = Date()
         for index in candidate.indices where ids.contains(candidate[index].id) {
             if watched {
-                if let duration = candidate[index].duration, duration > 0 {
-                    candidate[index].lastPlayedPosition = duration
-                } else {
-                    candidate[index].duration = 100
-                    candidate[index].lastPlayedPosition = 100
-                }
-                candidate[index].lastPlayedDate = now
+                candidate[index].manualWatchedAt = now
             } else {
-                candidate[index].lastPlayedPosition = 0
-                candidate[index].lastPlayedDate = nil
+                candidate[index].clearWatchState()
             }
         }
         guard candidate != items else { return }
@@ -1270,6 +1262,10 @@ extension LibraryStore {
             if other.lastPlayedPosition > merged.lastPlayedPosition {
                 merged.lastPlayedPosition = other.lastPlayedPosition
                 merged.lastPlayedDate = other.lastPlayedDate ?? merged.lastPlayedDate
+                merged.isLegacyAmbiguousPlayback = other.isLegacyAmbiguousPlayback
+            }
+            if let manual = other.manualWatchedAt, manual > (merged.manualWatchedAt ?? .distantPast) {
+                merged.manualWatchedAt = manual
             }
             if merged.duration == nil { merged.duration = other.duration }
             if merged.posterURL == nil, merged.editedFields?.contains(.poster) != true { merged.posterURL = other.posterURL }
@@ -1447,15 +1443,17 @@ extension LibraryStore {
         }
     }
 
-    /// Most recently played episode for a series. All entry points use this single
-    /// source so a show never resets to S1E1 after progress exists.
+    /// Latest episode milestone for series navigation (playback or a manual
+    /// completion). An explicit mark still advances episode navigation.
     func latestPlayedEpisode(imdb: String?, tmdb: Int?) -> EpisodeRef? {
         items.filter { item in
-            guard item.episode != nil, item.lastPlayedDate != nil || item.lastPlayedPosition > 0 else { return false }
+            guard item.episode != nil,
+                  item.lastPlayedDate != nil || item.lastPlayedPosition > 0 || item.manualWatchedAt != nil else { return false }
             return (imdb != nil && item.contentID?.imdb == imdb) || (tmdb != nil && item.contentID?.tmdb == tmdb)
         }
         .max { lhs, rhs in
-            let ld = lhs.lastPlayedDate ?? .distantPast, rd = rhs.lastPlayedDate ?? .distantPast
+            let ld = max(lhs.lastPlayedDate ?? .distantPast, lhs.manualWatchedAt ?? .distantPast)
+            let rd = max(rhs.lastPlayedDate ?? .distantPast, rhs.manualWatchedAt ?? .distantPast)
             if ld != rd { return ld < rd }
             let le = lhs.episode!, re = rhs.episode!
             return le.season == re.season ? le.number < re.number : le.season < re.season
