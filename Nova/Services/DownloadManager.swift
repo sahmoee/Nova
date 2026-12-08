@@ -225,9 +225,12 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         persistNow(); refreshAvailableStorage(); pumpQueue()
     }
 
-    func removeCompleted() {
-        downloads.filter { $0.state == .complete }.forEach(removeFiles)
-        downloads.removeAll { $0.state == .complete }
+    func removeCompleted(confirmedIDs: Set<UUID>) {
+        let selected = downloads.filter { $0.state == .complete && confirmedIDs.contains($0.id) }
+        guard !selected.isEmpty else { return }
+        selected.forEach(removeFiles)
+        let removedIDs = Set(selected.map(\.id))
+        downloads.removeAll { removedIDs.contains($0.id) }
         persistNow(); refreshAvailableStorage()
     }
 

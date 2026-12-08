@@ -21,7 +21,7 @@ private struct OfflineDownloadsContent: View {
     @State private var filter: Filter = .all
     @State private var sort: Sort = .newest
     @State private var pendingRemoval: OfflineDownload?
-    @State private var showRemoveCompleted = false
+    @State private var pendingCompletedRemoval: Set<UUID>?
     @State private var playbackItem: MediaItem?
     @State private var expandedDevices: Set<UUID> = []
 
@@ -89,12 +89,17 @@ private struct OfflineDownloadsContent: View {
             }
             Button("Cancel", role: .cancel) { pendingRemoval = nil }
         } message: { Text("“\(pendingRemoval?.title ?? "This download")” will be removed from this device. Your library and watch progress are kept.") }
-        .confirmationDialog("Remove all completed downloads?", isPresented: $showRemoveCompleted,
-                            titleVisibility: .visible) {
-            Button("Remove Completed", role: .destructive) { manager.removeCompleted() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Remove \(manager.completedCount) completed downloads from this device. Your library and watch progress are kept.")
+        .confirmationDialog("Remove completed downloads?", isPresented: Binding(
+            get: { pendingCompletedRemoval != nil }, set: { if !$0 { pendingCompletedRemoval = nil } }
+        ), titleVisibility: .visible, presenting: pendingCompletedRemoval) { ids in
+            Button("Remove Completed", role: .destructive) {
+                manager.removeCompleted(confirmedIDs: ids)
+                pendingCompletedRemoval = nil
+            }
+            Button("Cancel", role: .cancel) { pendingCompletedRemoval = nil }
+        } message: { ids in
+            let count = ids.count
+            Text("Remove \(count) completed download\(count == 1 ? "" : "s") from this device. Newly completed downloads, your library, and watch progress are kept.")
         }
         .novaFullScreenCover(item: $playbackItem) { item in
             NavigationStack { PlayerView(item: item) }
@@ -145,7 +150,11 @@ private struct OfflineDownloadsContent: View {
                 if manager.downloads.contains(where: { $0.state == .paused }) { Button("Resume All", systemImage: "play.fill", action: manager.resumeAll) }
                 if manager.failedCount > 0 { Button("Retry Failed", systemImage: "arrow.clockwise", action: manager.retryAllFailed) }
                 if manager.completedCount > 0 {
-                    Divider(); Button("Remove Completed", systemImage: "trash", role: .destructive) { showRemoveCompleted = true }
+                    Divider()
+                    Button("Remove Completed", systemImage: "trash", role: .destructive) {
+                        let ids = Set(manager.downloads.filter { $0.state == .complete }.map(\.id))
+                        if !ids.isEmpty { pendingCompletedRemoval = ids }
+                    }
                 }
             } label: {
                 Label("Queue Actions", systemImage: "ellipsis.circle")
